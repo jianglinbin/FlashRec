@@ -8,7 +8,9 @@
 // d637：windows.h 必须早于 glfw3.h —— glfw3.h 会先定义 APIENTRY，随后 minwindef.h
 //   再定义就 C4005 宏重定义（0.7.0 发布构建里遗留的那条告警）。
 #include <windows.h>
-#include <GLFW/glfw3.h>
+#endif
+#include <GLFW/glfw3.h>  // 平台无关：GLFWwindow / glfwGetCurrentContext 全平台都要用
+#if defined(_WIN32)
 #include <GL/gl.h>
 #define GLFW_EXPOSE_NATIVE_WIN32
 #include <GLFW/glfw3native.h>
