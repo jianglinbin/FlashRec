@@ -1,5 +1,7 @@
 #include "update/downloader.h"
 
+#include "app/time_util.h"
+
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -22,15 +24,7 @@ constexpr long long kExtraSpace = 50LL * kMiB;
 constexpr long long kDownloadStallSec = 30;
 constexpr auto kProgressInterval = std::chrono::milliseconds(250);  // 最多 4Hz
 
-bool is_hex64(const std::string& s) {
-  if (s.size() != 64) return false;
-  for (unsigned char c : s) {
-    const bool digit = c >= '0' && c <= '9';
-    const bool lower = c >= 'a' && c <= 'f';
-    if (!digit && !lower) return false;
-  }
-  return true;
-}
+bool is_hex64(const std::string& s) { return is_sha256_hex(s); }
 
 long long file_size_or(const std::string& path, long long fallback) {
   std::error_code ec;
@@ -78,11 +72,7 @@ struct AttemptState {
   long long last_report_ms = 0;
 };
 
-long long now_ms() {
-  return std::chrono::duration_cast<std::chrono::milliseconds>(
-             std::chrono::steady_clock::now().time_since_epoch())
-      .count();
-}
+long long now_ms() { return static_cast<long long>(mono_ns() / 1000000ULL); }
 
 bool open_append(std::ofstream* out, const std::string& path) {
   out->open(path, std::ios::binary | std::ios::app);

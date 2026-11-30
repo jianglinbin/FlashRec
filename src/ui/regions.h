@@ -108,6 +108,7 @@ struct UiRegions {
 // thumb_enabled：缩略图预览源就绪（render_loop 的 thumb_ != nullptr）。
 UiRegions compute_regions(NVGcontext* vg, const Theme& t, float w, float h,
                           const PlaybackSnapshot& snap, const ViewInput& in,
-                          bool media, bool pip, float fade, bool thumb_enabled);
+                          bool media, bool pip, float fade, bool thumb_enabled,
+                          const Geom* precomputed = nullptr);
 
 }  // namespace fr

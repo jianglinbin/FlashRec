@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -37,7 +38,7 @@ struct PlaybackSnapshot {
   bool picture_ready = false; // file-loaded，画面可显示
   int volume = 100;           // 0-100（百分比与 dB 共用此真值，R4）
   bool muted = false;
-  double speed = 1.0;         // 播放倍速（d169；mpv speed 属性，1.0 = 原速）
+  double speed = 1.0;         // 播放倍速（d169；1.0 = 原速）
   bool has_session = false;   // true = 有会话（含保持期）
   double stopped_at = 0.0;    // 进入 STOPPED 的单调时刻；0 = 非保持期
   CastSource source = CastSource::Dlna;  // 当前会话来源（d267；UI 徽章/协议应答）
@@ -95,10 +96,25 @@ struct AirplayEvent {
 
 class EventBus {
  public:
+  // ★d581：唤醒注入口。主循环空闲时阻塞在 glfwWaitEventsTimeout(50ms) 上，
+  // 而这里的三条队列都是**跨线程**生产（libupnp / UxPlay 回调线程）——
+  // 不主动打断等待，命令最坏要等满一个巡检周期才开始执行。AirPlay 首帧到出画
+  // 这一段（d580 实测 750ms 里的 ~0-50ms）就白等在这里。
+  // 回调由 main 在窗口建好后注入（glfwPostEmptyEvent）；EventBus 自己不碰平台 API
+  //（AGENTS 规则 5：平台差异只在 src/platform；这里连 include 都不进）。
+  void set_wake_cb(std::function<void()> cb) {
+    std::lock_guard<std::mutex> lk(mu_);
+    wake_ = std::move(cb);
+  }
   // 任意线程可调
   void publish_dmr(DmrCommand c) {
-    std::lock_guard<std::mutex> lk(mu_);
-    cmds_.push_back(std::move(c));
+    std::function<void()> w;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      cmds_.push_back(std::move(c));
+      w = wake_;  // 拷贝出锁再调（回调里若再碰总线不会自锁）
+    }
+    if (w) w();
   }
   // 仅主线程可调（publish_player 在主线程）
   void publish_player(PlayerEvent e) {
@@ -142,9 +158,14 @@ class EventBus {
   }
   // d267：AirPlay 反馈事件（第四队列，任意线程 publish —— lib 回调线程生产）。
   void publish_airplay(AirplayEvent e) {
-    std::lock_guard<std::mutex> lk(mu_);
-    if (airplays_.size() >= 16) airplays_.pop_front();  // 容量 16 丢最旧
-    airplays_.push_back(std::move(e));
+    std::function<void()> w;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      if (airplays_.size() >= 16) airplays_.pop_front();  // 容量 16 丢最旧
+      airplays_.push_back(std::move(e));
+      w = wake_;
+    }
+    if (w) w();  // d581：客户端连上/镜像开始也要立刻被主循环看到（PIN 卡片/转场）
   }
   // 单消费者：只有 main 主循环 drain_airplay（FR_AIRPLAY 才有生产者；OFF 时
   // 队列恒空、零开销 —— 结构无条件保留以维持编译面稳定）。
@@ -173,6 +194,7 @@ class EventBus {
   std::deque<AirplayEvent> airplays_;  // d267：AirPlay 反馈（容量 16，丢最旧）
   PlaybackSnapshot snapshot_;
   std::atomic<uint64_t> snap_version_{0};  // d47：快照代数（见 snapshot_version）
+  std::function<void()> wake_;             // d581：主循环唤醒（main 注入，见 set_wake_cb）
 };
 
 }  // namespace fr

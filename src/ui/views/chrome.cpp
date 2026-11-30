@@ -23,6 +23,38 @@ namespace fr {
 
 namespace {
 
+// 顶栏 pill 按钮共用件（d562：更新按钮 / 帮助按钮同构）：
+// 命中口径 —— 展开态整条 pill 可点、收起态只认图标方块；用上一帧 hover 选矩形，
+// 展开瞬间命中随之放大，指针向左移不会在视觉扩展途中断掉悬停。
+BtnState top_pill_state(ViewInput& in, const Theme& t, const UpdateBtnGeom& g, int btn_id) {
+  const bool expanded = in.btns.hover[btn_id] > 0.01f;
+  const float hx = expanded ? g.x : g.right - g.base_w;
+  const float hw = expanded ? g.w : g.base_w;
+  const bool inside = in.mx >= hx && in.mx < hx + hw && in.my >= 0 && in.my < g.h;
+  return button_hit(in.btns, btn_id, inside, true, in.down, in.dt, t);
+}
+
+// 底板 —— 右缘固定、宽度随 hover 左扩；按压只缩高度与图标，文字锚点不动。
+void draw_top_pill_bg(NVGcontext* vg, const Theme& t, const UpdateBtnGeom& g,
+                      const BtnState& st) {
+  const auto& L = t.layout;
+  const float k = 1.f - (1.f - L.btnPressScale) * st.press;
+  const float pw = g.base_w + (g.pill_w - g.base_w) * st.hover;
+  const float px = g.right - pw;
+  const float bh = L.skinBtnSize * k;
+  const float py = g.icon_cy - bh * 0.5f;
+  if (st.hover > 0.004f) {
+    NVGcolor c = t.btnHoverBg;
+    c.a *= st.hover;
+    rounded_rect(vg, px, py, pw, bh, L.btnRadius * k, c);
+  }
+  if (st.press > 0.004f) {
+    NVGcolor c = t.btnPressBg;
+    c.a *= st.press;
+    rounded_rect(vg, px, py, pw, bh, L.btnRadius * k, c);
+  }
+}
+
 bool in_rect(float px, float py, float x, float y, float w, float h) {
   return px >= x && px <= x + w && py >= y && py <= y + h;
 }
@@ -40,9 +72,10 @@ inline bool eff_muted(const PlaybackSnapshot& s) { return s.muted || s.volume <=
 }  // namespace
 
 BarHit bar_hit(NVGcontext* vg, const Theme& t, float w, float h, const PlaybackSnapshot& snap,
-               const ViewInput& in, bool media_enabled) {
+               const ViewInput& in, bool media_enabled, const Geom* precomputed) {
   const auto& L = t.layout;
-  const Geom g = geom_of(vg, t, w, h, snap, media_enabled);
+  const Geom g = precomputed != nullptr ? *precomputed
+                                        : geom_of(vg, t, w, h, snap, media_enabled);
   const float hs = L.btnHit * 0.5f;
   const float mx = in.mx, my = in.my;
   BarHit r;
@@ -52,7 +85,7 @@ BarHit bar_hit(NVGcontext* vg, const Theme& t, float w, float h, const PlaybackS
   const float bh = y1 - y0;
 
   // 时间文字区（与 --:-- 占位等宽，避免文字随内容伸缩时命中区抖动）
-  const float timeW = text_width(vg, L.timeFont, "--:--");
+  const float timeW = text_width_cached(vg, L.timeFont, "--:--");
   r.time = in_rect(mx, my, g.timeCurX - 2, y0, timeW + 6, bh) ||
            in_rect(mx, my, g.timeLeftX - 4, y0, timeW + 6, bh);
 
@@ -186,30 +219,11 @@ void draw_update_button(NVGcontext* vg, const Theme& t, float w, ViewInput& in, 
   if (in.update.stage != UpdateStage::Ready) return;  // 就绪才出现（自动下载完成 = 唯一提示）
   const auto& L = t.layout;
   const UpdateBtnGeom g = update_button_geom(vg, t, w);
-  // 展开态整条 pill 可点、收起态只认图标方块。用上一帧 hover 选命中矩形：
-  // 展开瞬间命中随之放大，指针向左移不会在视觉扩展途中断掉悬停。
-  const bool expanded = in.btns.hover[kBtnUpdateTop] > 0.01f;
-  const float hx = expanded ? g.x : g.right - g.base_w;
-  const float hw = expanded ? g.w : g.base_w;
-  const bool inside = in.mx >= hx && in.mx < hx + hw && in.my >= 0 && in.my < g.h;
-  BtnState st = button_hit(in.btns, kBtnUpdateTop, inside, true, in.down, in.dt, t);
+  // d562：命中/底板与帮助按钮共用同一实现（top_pill_state / draw_top_pill_bg）
+  BtnState st = top_pill_state(in, t, g, kBtnUpdateTop);
   if (dmg_hit(clip, g.x, g.y, g.w, g.h)) {
     const float k = 1.f - (1.f - L.btnPressScale) * st.press;
-    // 底板右缘固定、宽度随 hover 左扩；按压只缩高度与图标，文字锚点不动
-    const float pw = g.base_w + (g.pill_w - g.base_w) * st.hover;
-    const float px = g.right - pw;
-    const float bh = L.skinBtnSize * k;
-    const float py = g.icon_cy - bh * 0.5f;
-    if (st.hover > 0.004f) {
-      NVGcolor c = t.btnHoverBg;
-      c.a *= st.hover;
-      rounded_rect(vg, px, py, pw, bh, L.btnRadius * k, c);
-    }
-    if (st.press > 0.004f) {
-      NVGcolor c = t.btnPressBg;
-      c.a *= st.press;
-      rounded_rect(vg, px, py, pw, bh, L.btnRadius * k, c);
-    }
+    draw_top_pill_bg(vg, t, g, st);
     if (st.hover > 0.004f) {
       NVGcolor tc = t.titleText;
       tc.a *= st.hover;
@@ -255,28 +269,11 @@ void draw_help_button(NVGcontext* vg, const Theme& t, float w, ViewInput& in, Vi
   const bool upd_visible = in.update.stage == UpdateStage::Ready;
   const UpdateBtnGeom g =
       help_button_geom(vg, t, w, upd_visible, in.btns.hover[kBtnUpdateTop]);
-  // 命中矩形口径与更新按钮一致：展开态整条 pill、收起态只认图标方块
-  const bool expanded = in.btns.hover[kBtnHelpTop] > 0.01f;
-  const float hx = expanded ? g.x : g.right - g.base_w;
-  const float hw = expanded ? g.w : g.base_w;
-  const bool inside = in.mx >= hx && in.mx < hx + hw && in.my >= 0 && in.my < g.h;
-  BtnState st = button_hit(in.btns, kBtnHelpTop, inside, true, in.down, in.dt, t);
+  // d562：命中/底板与帮助按钮共用同一实现（top_pill_state / draw_top_pill_bg）
+  BtnState st = top_pill_state(in, t, g, kBtnHelpTop);
   if (dmg_hit(clip, g.x, g.y, g.w, g.h)) {
     const float k = 1.f - (1.f - L.btnPressScale) * st.press;
-    const float pw = g.base_w + (g.pill_w - g.base_w) * st.hover;
-    const float px = g.right - pw;
-    const float bh = L.skinBtnSize * k;
-    const float py = g.icon_cy - bh * 0.5f;
-    if (st.hover > 0.004f) {
-      NVGcolor c = t.btnHoverBg;
-      c.a *= st.hover;
-      rounded_rect(vg, px, py, pw, bh, L.btnRadius * k, c);
-    }
-    if (st.press > 0.004f) {
-      NVGcolor c = t.btnPressBg;
-      c.a *= st.press;
-      rounded_rect(vg, px, py, pw, bh, L.btnRadius * k, c);
-    }
+    draw_top_pill_bg(vg, t, g, st);
     if (st.hover > 0.004f) {
       NVGcolor tc = t.titleText;
       tc.a *= st.hover;
@@ -289,6 +286,16 @@ void draw_help_button(NVGcontext* vg, const Theme& t, float w, ViewInput& in, Vi
          NVG_ALIGN_CENTER | NVG_ALIGN_MIDDLE);
   }
   if (st.clicked && cb.on_help) cb.on_help();
+}
+
+// d569：待机态 / 播放态共用的顶栏右侧按钮簇（从右到左：三键 → 皮肤 → 更新 → 帮助）。
+// 两态此前各抄一份 4 行调用，新增按钮时必漏一侧；收敛一处防漂移。
+void draw_top_bar_actions(NVGcontext* vg, const Theme& t, float w, ViewInput& in,
+                          ViewCallbacks& cb, const DmgRect* clip) {
+  draw_win_buttons(vg, t, w, in, cb, clip);
+  draw_skin_button(vg, t, w, in, cb, clip);
+  draw_update_button(vg, t, w, in, cb, clip);
+  draw_help_button(vg, t, w, in, cb, clip);
 }
 
 SkinMenuLayout skin_menu_layout(NVGcontext* vg, const Theme& t, float win_w, float win_h,
@@ -310,11 +317,44 @@ SkinMenuLayout skin_menu_layout(NVGcontext* vg, const Theme& t, float win_w, flo
   return lay;
 }
 
-int skin_menu_item_at(const SkinMenuLayout& lay, float px, float py) {
-  if (px < lay.x || px > lay.x + lay.w || py < lay.y || py > lay.y + lay.h) return -1;
-  for (int i = 0; i < lay.count; i++)
-    if (py >= lay.y + lay.ys[i] && py <= lay.y + lay.ys[i] + lay.item_h) return i;
+// 菜单条目命中（皮肤 / 倍速 / 右键三处共用；d569 合并三份逐行相同的循环）。
+// 边界统一半开区间（px ∈ [x, x+w)、py ∈ [y, y+h)），相邻条目边界不再重叠 1px。
+static int menu_item_hit(float px, float py, float x, float y, float w, float h, int count,
+                         const float* ys, float item_h, const bool* sep = nullptr) {
+  if (px < x || px >= x + w || py < y || py >= y + h) return -1;
+  for (int i = 0; i < count; ++i) {
+    if (sep != nullptr && sep[i]) continue;
+    if (py >= y + ys[i] && py < y + ys[i] + item_h) return i;
+  }
   return -1;
+}
+
+// 倍速档位标签缓存（7 档固定值；避免布局+绘制每帧 14 次 std::string 分配）。
+static const std::string& speed_label_cached(int index) {
+  static const std::vector<std::string> kLabels = [] {
+    std::vector<std::string> v;
+    v.reserve(kSpeedPresetCount);
+    for (int i = 0; i < kSpeedPresetCount; ++i) v.push_back(format_speed(speed_preset(i)));
+    return v;
+  }();
+  static const std::string kFallback = "1.0x";
+  return index >= 0 && index < static_cast<int>(kLabels.size()) ? kLabels[index] : kFallback;
+}
+
+// 底栏倍速按钮标签（snap.speed 不变时零分配；渲染线程独占）。
+static const std::string& speed_button_label(double speed) {
+  static thread_local double last = -1.0;
+  static thread_local std::string text;
+  if (speed != last) {
+    last = speed;
+    text = format_speed(speed);
+  }
+  return text;
+}
+
+int skin_menu_item_at(const SkinMenuLayout& lay, float px, float py) {
+  return menu_item_hit(px, py, lay.x, lay.y, lay.w, lay.h, lay.count,
+                       lay.ys.empty() ? nullptr : lay.ys.data(), lay.item_h);
 }
 
 void draw_skin_menu(NVGcontext* vg, const Theme& t, const SkinMenuLayout& lay,
@@ -327,18 +367,10 @@ void draw_skin_menu(NVGcontext* vg, const Theme& t, const SkinMenuLayout& lay,
     const float iy = lay.y + lay.ys[i];
     const bool hov = i == hover;
     if (hov)
-      rounded_rect(vg, lay.x + 4.f, iy, lay.w - 8.f, lay.item_h, L.badgeRadius, t.btnHoverBg);
+      menu_row_hover(vg, t, lay.x, iy, lay.w, lay.item_h);
     const float cy = iy + lay.item_h * 0.5f;
     if (i == cur) {
-      const float x0 = lay.x + L.ctxPadX + 4.f;
-      nvgBeginPath(vg);
-      nvgMoveTo(vg, x0, cy + 1.f);
-      nvgLineTo(vg, x0 + 4.f, cy + 5.f);
-      nvgLineTo(vg, x0 + 11.f, cy - 4.f);
-      nvgStrokeColor(vg, t.played);
-      nvgStrokeWidth(vg, 2.f);
-      nvgLineCap(vg, NVG_ROUND);
-      nvgStroke(vg);
+      menu_check(vg, lay.x + L.ctxPadX + 4.f, cy, t.played);
     }
     const NVGcolor col = hov ? t.icon : t.subText;
     text(vg, t, lay.x + L.ctxPadX + L.ctxCheckW, cy, L.titleFont, col, names[i].c_str());
@@ -348,10 +380,11 @@ void draw_skin_menu(NVGcontext* vg, const Theme& t, const SkinMenuLayout& lay,
 void draw_bottom_bar(NVGcontext* vg, const Theme& t, float w, float h,
                      const PlaybackSnapshot& snap, ViewInput& in, ViewCallbacks& cb,
                      bool media_enabled, float fade, bool show_thumb_preview, float rad,
-                     int thumb_img, const DmgRect* clip) {
+                     int thumb_img, const DmgRect* clip, const Geom* precomputed) {
   const auto& L = t.layout;
-  const Geom g = geom_of(vg, t, w, h, snap, media_enabled);
-  const BarHit hit = bar_hit(vg, t, w, h, snap, in, media_enabled);
+  const Geom g = precomputed != nullptr ? *precomputed
+                                        : geom_of(vg, t, w, h, snap, media_enabled);
+  const BarHit hit = bar_hit(vg, t, w, h, snap, in, media_enabled, &g);
   const float cy = g.cy;
   const bool paused = snap.state == TransportState::PausedPlayback;
 
@@ -460,7 +493,7 @@ void draw_bottom_bar(NVGcontext* vg, const Theme& t, float w, float h,
     const float k = pill_btn_bg(vg, t, g.speedX, cy, L.speedW, L.btnBoxW, st);
     const NVGcolor col =
         (media_enabled && !speed_forbidden) ? btn_icon_color(t, st) : t.iconDisabled;
-    text(vg, t, g.speedX, cy, L.speedFont * k, col, format_speed(snap.speed).c_str(),
+    text(vg, t, g.speedX, cy, L.speedFont * k, col, speed_button_label(snap.speed).c_str(),
          NVG_ALIGN_CENTER | NVG_ALIGN_MIDDLE);
     if (st.clicked && cb.on_speed) cb.on_speed();
   }
@@ -736,63 +769,30 @@ void draw_osd(NVGcontext* vg, const Theme& t, float w, float h, const PlaybackSn
 
     text(vg, t, icon_cx + icon_half + gap, cy, L.osdFont * s, t.subText, label,
          NVG_ALIGN_LEFT | NVG_ALIGN_MIDDLE);
-  } else if (in.osd_kind == 4) {
-    // —— 倍速反馈（d169）：横向面板，居中显示「倍速 1.5x」；无图标 ——
+  } else if (in.osd_kind >= 4 && in.osd_kind <= 7) {
+    // 倍速 / 窗口缩放 / 画面缩放 / 画面填充：同一「居中文字面板」骨架。
+    // d569 合并：原四段（kind4~7）逐行相同，仅 label 不同。
+    std::string label;
+    if (in.osd_kind == 4) {
+      label = tr(i18n::StrId::OsdSpeedPrefix) + format_speed(in.osd_value);
+    } else if (in.osd_kind == 5) {
+      label = tr(i18n::StrId::OsdWindowPrefix) + std::to_string((int)(in.osd_value + 0.5)) + "%";
+    } else if (in.osd_kind == 6) {
+      label = tr(i18n::StrId::OsdZoomPrefix) + std::to_string((int)(in.osd_value + 0.5)) + "%";
+    } else {
+      // osd_value = 模式号（0 自动 / 1 铺满 / 2 完整画面 / 3 拉伸，player FitMode 同表）。
+      const int m = (int)(in.osd_value + 0.5);
+      // tr() 返回 const char*，拼接必须由 std::string 起头（C2110：指针 + 指针非法）。
+      label = std::string(tr(i18n::StrId::OsdFitPrefix)) +
+              tr(m == 1   ? i18n::StrId::FitModeCover
+                 : m == 2 ? i18n::StrId::FitModeContain
+                 : m == 3 ? i18n::StrId::FitModeStretch
+                          : i18n::StrId::FitModeAuto);
+    }
     const float px = L.osdEdgeGap;
     const float py = L.osdTopGap;
     const float s = std::min(1.f, h * L.osdMaxHRatio / L.osdSeekH);
     const float ph = L.osdSeekH * s;
-    const std::string label =
-        tr(i18n::StrId::OsdSpeedPrefix) + format_speed(in.osd_value);
-    const float tw = text_width(vg, L.osdFont * s, label.c_str());
-    const float pw = tw + L.osdSpeedPad * s;
-    rounded_rect(vg, px, py, pw, ph, L.osdRadius * s, t.barBg);
-    text(vg, t, px + pw * 0.5f, py + ph * 0.5f, L.osdFont * s, t.subText, label.c_str(),
-         NVG_ALIGN_CENTER | NVG_ALIGN_MIDDLE);
-  } else if (in.osd_kind == 5) {
-    // —— 窗口缩放反馈（v0.6.1 d343）：横向面板，居中显示「窗口 100%」；无图标 ——
-    // 照 kind4 骨架（同一 token 集，零新增 layout token）；osd_value = 缩放百分比
-    //（50/100/150/200，数字键 1–4 触发）。
-    const float px = L.osdEdgeGap;
-    const float py = L.osdTopGap;
-    const float s = std::min(1.f, h * L.osdMaxHRatio / L.osdSeekH);
-    const float ph = L.osdSeekH * s;
-    const std::string label =
-        tr(i18n::StrId::OsdWindowPrefix) + std::to_string((int)(in.osd_value + 0.5)) + "%";
-    const float tw = text_width(vg, L.osdFont * s, label.c_str());
-    const float pw = tw + L.osdSpeedPad * s;
-    rounded_rect(vg, px, py, pw, ph, L.osdRadius * s, t.barBg);
-    text(vg, t, px + pw * 0.5f, py + ph * 0.5f, L.osdFont * s, t.subText, label.c_str(),
-         NVG_ALIGN_CENTER | NVG_ALIGN_MIDDLE);
-  } else if (in.osd_kind == 6) {
-    // —— 画面缩放反馈（v0.6.1 d350）：照 kind5 骨架，label 区分「画面 N%」——
-    // Ctrl+↑↓/Ctrl+滚轮步进（50–500%、步进 10%，中心放大）；窗口尺寸不变。
-    const float px = L.osdEdgeGap;
-    const float py = L.osdTopGap;
-    const float s = std::min(1.f, h * L.osdMaxHRatio / L.osdSeekH);
-    const float ph = L.osdSeekH * s;
-    const std::string label =
-        tr(i18n::StrId::OsdZoomPrefix) + std::to_string((int)(in.osd_value + 0.5)) + "%";
-    const float tw = text_width(vg, L.osdFont * s, label.c_str());
-    const float pw = tw + L.osdSpeedPad * s;
-    rounded_rect(vg, px, py, pw, ph, L.osdRadius * s, t.barBg);
-    text(vg, t, px + pw * 0.5f, py + ph * 0.5f, L.osdFont * s, t.subText, label.c_str(),
-         NVG_ALIGN_CENTER | NVG_ALIGN_MIDDLE);
-  } else if (in.osd_kind == 7) {
-    // —— 画面填充模式反馈（d426）：照 kind5/6 骨架，label = 「画面模式：铺满」——
-    // osd_value = 模式号（0 自动 / 1 铺满 / 2 完整画面 / 3 拉伸，player FitMode 同表）。
-    const float px = L.osdEdgeGap;
-    const float py = L.osdTopGap;
-    const float s = std::min(1.f, h * L.osdMaxHRatio / L.osdSeekH);
-    const float ph = L.osdSeekH * s;
-    const int m = (int)(in.osd_value + 0.5);
-    // tr() 返回 const char*，拼接必须由 std::string 起头（C2110：指针 + 指针非法）。
-    const std::string label =
-        std::string(tr(i18n::StrId::OsdFitPrefix)) +
-        tr(m == 1   ? i18n::StrId::FitModeCover
-           : m == 2 ? i18n::StrId::FitModeContain
-           : m == 3 ? i18n::StrId::FitModeStretch
-                    : i18n::StrId::FitModeAuto);
     const float tw = text_width(vg, L.osdFont * s, label.c_str());
     const float pw = tw + L.osdSpeedPad * s;
     rounded_rect(vg, px, py, pw, ph, L.osdRadius * s, t.barBg);
@@ -836,12 +836,7 @@ void draw_help(NVGcontext* vg, const Theme& t, float win_w, float win_h,
   if (clip && !dmg_hit(clip, 0.f, 0.f, win_w, win_h)) return;
 
   // 全屏遮罩（压暗底层；不拦 ESC/点击——关闭逻辑在 render_loop）
-  nvgGlobalAlpha(vg, 0.55f);
-  nvgBeginPath(vg);
-  nvgRect(vg, 0.f, 0.f, win_w, win_h);
-  nvgFillColor(vg, nvgRGBA(0x00, 0x00, 0x00, 160));
-  nvgFill(vg);
-  nvgGlobalAlpha(vg, 1.f);
+  draw_scrim(vg, win_w, win_h);
 
   // 居中卡片：行数驱动高度；字号/间距照菜单惯例（titleFont 行、osdRadius 圆角）
   const float font = L.titleFont;
@@ -920,12 +915,7 @@ bool CtxMenuLayout::contains(float px, float py) const {
 }
 
 int CtxMenuLayout::item_at(float px, float py) const {
-  if (!contains(px, py)) return -1;
-  for (int i = 0; i < count; i++) {
-    if (sep[i]) continue;
-    if (py >= y + ys[i] && py < y + ys[i] + item_h) return i;
-  }
-  return -1;
+  return menu_item_hit(px, py, x, y, w, h, count, ys, item_h, sep);
 }
 
 CtxMenuLayout ctx_menu_layout(NVGcontext* vg, const Theme& t, const PopupArea& area,
@@ -1012,19 +1002,11 @@ void draw_ctx_menu(NVGcontext* vg, const Theme& t, const CtxMenuLayout& lay,
     }
     const bool hov = i == hover && items[i].enabled;
     if (hov)
-      rounded_rect(vg, lay.x + 4.f, iy, lay.w - 8.f, lay.item_h, L.badgeRadius, t.btnHoverBg);
+      menu_row_hover(vg, t, lay.x, iy, lay.w, lay.item_h);
     const float cy = iy + lay.item_h * 0.5f;
     if (items[i].checkable && items[i].checked) {
       // 手绘 ✓（两段线段；不依赖字体字形，禁用态也保持原勾选可见性）
-      const float x0 = lay.x + L.ctxPadX + 4.f;
-      nvgBeginPath(vg);
-      nvgMoveTo(vg, x0, cy + 1.f);
-      nvgLineTo(vg, x0 + 4.f, cy + 5.f);
-      nvgLineTo(vg, x0 + 11.f, cy - 4.f);
-      nvgStrokeColor(vg, t.played);
-      nvgStrokeWidth(vg, 2.f);
-      nvgLineCap(vg, NVG_ROUND);
-      nvgStroke(vg);
+      menu_check(vg, lay.x + L.ctxPadX + 4.f, cy, t.played);
     }
     // 禁用色用 iconDisabled（30% 白，与底栏图标禁用同一 token）：
     // mutedText(#9aa0aa) 与 subText(#babec6) 太接近，视觉上分不出禁用态（d45 用户实测）
@@ -1079,7 +1061,7 @@ SpeedMenuLayout speed_menu_layout(NVGcontext* vg, const Theme& t, float win_w, f
   lay.item_h = L.speedItemH;
   float maxw = 0.f;
   for (int i = 0; i < lay.count; i++)
-    maxw = std::max(maxw, text_width(vg, L.speedFont, format_speed(speed_preset(i)).c_str()));
+    maxw = std::max(maxw, text_width_cached(vg, L.speedFont, speed_label_cached(i).c_str()));
   lay.w = L.ctxPadX + L.ctxCheckW + maxw + L.ctxRightPad;
   lay.h = lay.count * lay.item_h + L.speedMenuPadY * 2;
   lay.x = std::min(std::max(2.f, anchor_cx - lay.w * 0.5f),
@@ -1091,11 +1073,7 @@ SpeedMenuLayout speed_menu_layout(NVGcontext* vg, const Theme& t, float win_w, f
 }
 
 int speed_menu_item_at(const SpeedMenuLayout& lay, float px, float py) {
-  if (px < lay.x || px > lay.x + lay.w || py < lay.y || py > lay.y + lay.h) return -1;
-  for (int i = 0; i < lay.count; i++) {
-    if (py >= lay.y + lay.ys[i] && py <= lay.y + lay.ys[i] + lay.item_h) return i;
-  }
-  return -1;
+  return menu_item_hit(px, py, lay.x, lay.y, lay.w, lay.h, lay.count, lay.ys, lay.item_h);
 }
 
 void draw_speed_menu(NVGcontext* vg, const Theme& t, const SpeedMenuLayout& lay,
@@ -1108,22 +1086,14 @@ void draw_speed_menu(NVGcontext* vg, const Theme& t, const SpeedMenuLayout& lay,
     const float iy = lay.y + lay.ys[i];
     const bool hov = i == hover;
     if (hov)
-      rounded_rect(vg, lay.x + 4.f, iy, lay.w - 8.f, lay.item_h, L.badgeRadius, t.btnHoverBg);
+      menu_row_hover(vg, t, lay.x, iy, lay.w, lay.item_h);
     const float cy = iy + lay.item_h * 0.5f;
     if (i == cur) {  // 当前档位打勾（与右键菜单同一手绘勾选样式）
-      const float x0 = lay.x + L.ctxPadX + 4.f;
-      nvgBeginPath(vg);
-      nvgMoveTo(vg, x0, cy + 1.f);
-      nvgLineTo(vg, x0 + 4.f, cy + 5.f);
-      nvgLineTo(vg, x0 + 11.f, cy - 4.f);
-      nvgStrokeColor(vg, t.played);
-      nvgStrokeWidth(vg, 2.f);
-      nvgLineCap(vg, NVG_ROUND);
-      nvgStroke(vg);
+      menu_check(vg, lay.x + L.ctxPadX + 4.f, cy, t.played);
     }
     const NVGcolor col = hov ? t.icon : t.subText;
     text(vg, t, lay.x + L.ctxPadX + L.ctxCheckW, cy, L.speedFont, col,
-         format_speed(speed_preset(i)).c_str());
+         speed_label_cached(i).c_str());
   }
 }
 

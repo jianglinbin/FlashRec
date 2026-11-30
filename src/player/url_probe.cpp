@@ -1,19 +1,17 @@
 #include "player/url_probe.h"
 
-#include <condition_variable>
+#include <gst/gst.h>
 
 #include "app/log.h"
 
-// mpv API 只准出现在 src/player/（AGENTS.md 规则 4）。
-#include <mpv/client.h>
-
+// GStreamer 时代的探测引擎：一条 uridecodebin → fakesink 的静默管线，
+// 只要它能从 PLAYING 走到 ASYNC_DONE（preroll 成功）且建出至少一条轨道，
+// 就判"本机可播"。不发音频、不出画面、不碰 GL —— 与主播放完全隔离。
 namespace fr {
 
 namespace {
 // 探测上限：HLS 主/媒体 playlist 慢源留足余量；超时判不可播（静默，不打扰）。
-constexpr double kProbeTimeoutSec = 12.0;
-// 每次 mpv_wait_event 的步长：足够小让「顶掉/退出」请求及时生效。
-constexpr double kEventWaitSec = 0.3;
+constexpr GstClockTime kProbeTimeoutNs = 12ull * GST_SECOND;
 }  // namespace
 
 UrlProbe::~UrlProbe() { shutdown(); }
@@ -21,7 +19,7 @@ UrlProbe::~UrlProbe() { shutdown(); }
 void UrlProbe::submit(std::string url) {
   {
     std::lock_guard<std::mutex> lk(mu_);
-    pending_.clear();          // latest-wins：旧探测作废（worker 比对 gen 自行放弃）
+    pending_.clear();  // latest-wins：旧探测作废（worker 比对 gen 自行放弃）
     pending_.push_back(std::move(url));
     ++gen_;
     if (!started_) {
@@ -29,6 +27,7 @@ void UrlProbe::submit(std::string url) {
       thread_ = std::thread([this] { run(); });
     }
   }
+  cv_.notify_one();
 }
 
 void UrlProbe::drain_results(std::vector<Result>& out) {
@@ -36,95 +35,114 @@ void UrlProbe::drain_results(std::vector<Result>& out) {
   out.swap(results_);
 }
 
-void UrlProbe::destroy_handle() {
-  if (mpv_) {
-    mpv_destroy(mpv_);  // 探测句柄无渲染上下文，直接销毁
-    mpv_ = nullptr;
-  }
-}
-
 void UrlProbe::shutdown() {
   {
     std::lock_guard<std::mutex> lk(mu_);
     quit_ = true;
-    ++gen_;
+    pending_.clear();
   }
+  cv_.notify_all();
   if (thread_.joinable()) thread_.join();
-  destroy_handle();
-}
-
-bool UrlProbe::ensure_handle() {
-  // 每次探测全新句柄（d74b）：复用句柄在 stop→loadfile 间有状态残留，
-  // 实测同 URL 第二次探测 24ms 即 END_FILE 误判不可播（第三次又正常）。
-  // 探测频率 = 用户复制频率，create/destroy 开销可忽略，换确定性。
-  destroy_handle();
-  mpv_ = mpv_create();
-  if (!mpv_) return false;
-  // 纯探测实例：无输出、无用户配置、无 ytdl（分享页脚本直接禁——它若能
-  // 解析出来的链接我们本来也会走 mpv 正式管线重开，探测只要 demux 结论）。
-  mpv_set_option_string(mpv_, "config", "no");
-  mpv_set_option_string(mpv_, "terminal", "no");
-  mpv_set_option_string(mpv_, "vo", "null");
-  mpv_set_option_string(mpv_, "ao", "null");
-  mpv_set_option_string(mpv_, "ytdl", "no");
-  mpv_set_option_string(mpv_, "pause", "yes");  // 探测态：loaded 即停，不出声不出帧
-  if (mpv_initialize(mpv_) < 0) {
-    FR_LOG_WARN("[CLIP] 探测 mpv 实例初始化失败");
-    mpv_destroy(mpv_);
-    mpv_ = nullptr;
-    return false;
-  }
-  return true;
+  started_ = false;
 }
 
 void UrlProbe::run() {
+  gst_init(nullptr, nullptr);
   std::unique_lock<std::mutex> lk(mu_);
   for (;;) {
+    cv_.wait(lk, [this] { return quit_ || !pending_.empty(); });
     if (quit_) return;
-    if (pending_.empty()) {
-      mu_.unlock();
-      // 轻量等待：无 condvar 唤醒的退化轮询（探测频率 = 用户复制频率，量级极低）
-      std::this_thread::sleep_for(std::chrono::milliseconds(120));
-      mu_.lock();
-      continue;
-    }
-    const std::string url = std::move(pending_.back());
+    std::string url = std::move(pending_.front());
     pending_.clear();
-    const uint64_t mygen = gen_;
-    mu_.unlock();
+    const uint64_t my_gen = gen_;
+    lk.unlock();
 
-    bool playable = false;
-    if (ensure_handle()) {
-      // argv 数组式命令：URL 原样透传，不经任何转义/解析（mpv_command_string
-      // 的 CLI 风格解析会被引号/特殊字符打穿——与 R1「URI 原样透传」同纪律）。
-      const char* cmd[] = {"loadfile", url.c_str(), "replace", nullptr};
-      mpv_command(mpv_, cmd);
-      const double deadline = mpv_get_time_us(mpv_) / 1e6 + kProbeTimeoutSec;
-      for (;;) {
-        const mpv_event* ev = mpv_wait_event(mpv_, kEventWaitSec);
-        {  // 顶掉/退出检查（每步一次；命中则中止本次探测且不产结果）
-          std::lock_guard<std::mutex> chk(mu_);
-          if (quit_ || gen_ != mygen) break;
-        }
-        if (!ev) continue;
-        if (ev->event_id == MPV_EVENT_FILE_LOADED) {
-          playable = true;  // demux 成功 = mpv 真能打开（探测的唯一定义）
-          break;
-        }
-        if (ev->event_id == MPV_EVENT_END_FILE) break;  // 解析失败/网络失败
-        if (ev->event_id == MPV_EVENT_SHUTDOWN) break;
-        if (mpv_get_time_us(mpv_) / 1e6 > deadline) break;
-      }
-    }
-    destroy_handle();  // 每次探测即用即毁（见 ensure_handle 注）
+    const bool ok = probe_one(url);
 
-    {
-      std::lock_guard<std::mutex> chk(mu_);
-      const bool superseded = quit_ || gen_ != mygen;
-      if (!superseded) results_.push_back({url, playable});
-    }
-    mu_.lock();
+    lk.lock();
+    if (quit_) return;
+    // 期间又提交了新 URL、或本线程已被要求退出 → 结果作废（latest-wins）
+    if (my_gen != gen_) continue;
+    results_.push_back(Result{url, ok});
+    lk.unlock();
+    FR_LOG_INFO("[PROBE] {} → {}", ok ? "可播" : "不可播", url);
+    lk.lock();
   }
+}
+
+bool UrlProbe::probe_one(const std::string& url) {
+  // 只用 decodebin + fakesink：不建 sink、不解码，preroll 只做 demux/parse。
+  GstElement* pipe = gst_pipeline_new("probe");
+  GstElement* src = gst_element_factory_make("uridecodebin", "src");
+  GstElement* sink = gst_element_factory_make("fakesink", "sink");
+  if (pipe == nullptr || src == nullptr || sink == nullptr) {
+    if (pipe != nullptr) gst_object_unref(pipe);
+    FR_LOG_ERROR("[PROBE] 缺 uridecodebin/fakesink 插件");
+    return false;
+  }
+  g_object_set(src, "uri", url.c_str(), nullptr);
+  g_object_set(sink, "sync", FALSE, "async", FALSE, nullptr);
+  gst_bin_add_many(GST_BIN(pipe), src, sink, nullptr);
+
+  // 有 pad 才挂（decodebin 的 pad-added 动态出现）
+  g_signal_connect(src, "pad-added",
+                   G_CALLBACK(+[](GstElement*, GstPad* pad, gpointer data) {
+                     GstElement* sink_el = static_cast<GstElement*>(data);
+                     GstPad* sp = gst_element_get_static_pad(sink_el, "sink");
+                     if (sp != nullptr) {
+                       if (!GST_PAD_IS_LINKED(sp)) gst_pad_link(pad, sp);
+                       gst_object_unref(sp);
+                     }
+                   }),
+                   sink);
+
+  // 有 track 才可播：ASYNC_DONE 与 EOS 两条退出路径共用同一判据。
+  auto has_tracks = [src] {
+    gint ntracks = 0;
+    g_object_get(src, "n-tracks", &ntracks, nullptr);
+    return ntracks > 0;
+  };
+
+  bool ok = false;
+  if (gst_element_set_state(pipe, GST_STATE_PLAYING) != GST_STATE_CHANGE_FAILURE) {
+    GstBus* bus = gst_element_get_bus(pipe);
+    const GstClockTime deadline = gst_util_get_timestamp() + kProbeTimeoutNs;
+    GstMessage* msg = nullptr;
+    while ((msg = gst_bus_timed_pop_filtered(
+                bus, deadline,
+                static_cast<GstMessageType>(GST_MESSAGE_ASYNC_DONE | GST_MESSAGE_ERROR |
+                                            GST_MESSAGE_EOS | GST_MESSAGE_STATE_CHANGED))) !=
+           nullptr) {
+      if (GST_MESSAGE_TYPE(msg) == GST_MESSAGE_ASYNC_DONE) {
+        // 走到 preroll/asnyc-done + 至少一条 track = 可播
+        ok = has_tracks();
+        gst_message_unref(msg);
+        break;
+      }
+      if (GST_MESSAGE_TYPE(msg) == GST_MESSAGE_ERROR) {
+        gchar* dbg = nullptr;
+        GError* ge = nullptr;
+        gst_message_parse_error(msg, &ge, &dbg);
+        FR_LOG_INFO("[PROBE] 失败: {}", ge != nullptr ? ge->message : "?");
+        if (ge != nullptr) g_error_free(ge);
+        g_free(dbg);
+        gst_message_unref(msg);
+        break;
+      }
+      if (GST_MESSAGE_TYPE(msg) == GST_MESSAGE_EOS) {
+        // 极短视频可能在 ASYNC_DONE 前就 EOS；有 track 也算可播
+        ok = has_tracks();
+        gst_message_unref(msg);
+        break;
+      }
+      gst_message_unref(msg);
+    }
+    if (msg == nullptr) FR_LOG_INFO("[PROBE] 超时 {}s", kProbeTimeoutNs / GST_SECOND);
+    gst_object_unref(bus);
+  }
+  gst_element_set_state(pipe, GST_STATE_NULL);
+  gst_object_unref(pipe);
+  return ok;
 }
 
 }  // namespace fr

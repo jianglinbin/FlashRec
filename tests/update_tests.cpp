@@ -19,7 +19,7 @@
 #include "update/downloader.h"
 #include "update/endpoint_policy.h"
 #include "update/http_client.h"
-#include "update/json_lite.h"
+#include "app/json.h"
 #include "update/release_info.h"
 #include "update/update_service.h"
 #include "update/verify.h"

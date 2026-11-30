@@ -2,7 +2,7 @@
 //
 // 线程模型（ledger d15）：
 //   主线程（消息/状态）—— glfw 事件、输入、DMR 与播放状态机、窗口形态操作。
-//   渲染线程（RenderLoop）—— 独占 GL 上下文，跑 mpv→FBO→nanovg→swap 全链。
+//   渲染线程（RenderLoop）—— 独占 GL 上下文，跑 GstGL 帧→纹理/FBO→nanovg→swap 全链。
 // 拆开的原因：Windows 拖拽窗口边缘时进入系统模态循环，glfwWaitEvents 不返回
 // （GLFW 官方 FAQ 3.5 承认此为 Windows 设计使然），单线程下渲染整体停摆，
 // 屏幕由 DWM 兜底拉伸 → "缩小正常、放大跟不上"。渲染搬线程后模态循环只能
@@ -21,6 +21,8 @@
 // glfw3.h 把 APIENTRY 定义为 __stdcall 且不撤销，后到的 minwindef.h 重定义成
 // WINAPI 会产生 C4005 宏重定义警告；windows.h 先到则 glfw3.h 检测已定义直接跳过。
 #include "app/log.h"
+#include "app/str_util.h"
+#include "app/time_util.h"
 
 #define GLFW_INCLUDE_NONE
 #include <GLFW/glfw3.h>
@@ -46,6 +48,7 @@
 #include "platform/autostart.h"  // d437：托盘「开机启动」
 #include "platform/clipboard.h"
 #include "platform/console.h"  // 运行时控制台（--console）+ UTF-8（d163）
+#include "platform/file_io.h"   // d569：整文件读取唯一实现
 #include "platform/keep_awake.h"
 #include "platform/paths.h"
 #include "platform/crash_dump.h"
@@ -66,10 +69,6 @@ using namespace fr;
 
 namespace {
 
-double mono_now() {
-  using namespace std::chrono;
-  return duration_cast<duration<double>>(steady_clock::now().time_since_epoch()).count();
-}
 
 // v0.6.2 d364：皮肤显示名（方案 D，KDE .desktop 多语言键模式）。
 // 取链：当前语言 name[<后缀>]（en-us→en / zh-cn→zh，键已由 loader 小写归一）
@@ -88,7 +87,7 @@ std::string skin_display_name(const SkinMeta& m) {
 }
 
 // d74：从剪贴板文本提取首个 http(s) URL（形式校验只到 scheme 级——「可播」
-// 的裁决交给 mpv 探测，这里不做媒体特征猜测，用户拍板「任意 URL+探测确认」）。
+// 的裁决交给 url_probe 探测，这里不做媒体特征猜测，用户拍板「任意 URL+探测确认」）。
 std::string extract_clipboard_url(const std::string& text) {
   if (text.empty() || text.size() > 64 * 1024) return "";
   size_t pos = std::string::npos;
@@ -288,6 +287,19 @@ int main(int argc, char** argv) {
   if (have_console && !want_console) console_set_utf8();
 
   paths::init();
+  // GStreamer 插件目录（Windows 便携布局）：必须在任何 gst_init 之前注入。
+  // 只设 *_1_0 变量，避免污染系统的 GStreamer 安装（开发机两者可共存）。
+  if (const std::string gpd = paths::gst_plugin_dir(); !gpd.empty()) {
+    paths::set_env("GST_PLUGIN_PATH_1_0", gpd);
+    paths::set_env("GST_PLUGIN_SYSTEM_PATH_1_0", gpd);
+  }
+  // GIO 模块目录同样必须在 gst_init 之前：TLS 后端（gioopenssl.dll）不在默认
+  // 搜索路径里的话，souphttpsrc 对 https 源一律 "Internal data stream error"，
+  // 手机端 DLNA 推 https 视频时表现为黑屏/连接失败。
+  if (const std::string gio = paths::gst_gio_module_dir(); !gio.empty()) {
+    paths::set_env("GIO_MODULE_DIR", gio);
+    paths::set_env("GIO_EXTRA_MODULES", gio);
+  }
   crash_dump::install(paths::log_dir());  // 未处理异常 → minidump（事后定位崩溃模块）
   Config cfg = Config::load(paths::config_file());
   // v0.6.2 d362：UI 语言。"auto"（默认）= 跟随系统界面语言（探测收口在
@@ -323,6 +335,17 @@ int main(int argc, char** argv) {
   } else {
     paths::set_env("FR_SOAP_INBOX_LOG", "");
     FR_LOG_INFO("[APP] SOAP 收件箱关闭（settings.json: log.soap_inbox）");
+  }
+
+  // d603：AirPlay 请求原文收件箱（cmake/airplay_inbox.cmake 的 UxPlay httpd 锚点补丁读此变量）。
+  // 与 SOAP 收件箱同一窗口、同一开关语义；补丁只在 -DFR_AIRPLAY_INBOX=ON 的构建里存在，
+  // 未打补丁时设了也没人读（空转，无副作用）。
+  if (cfg.log_airplay_inbox) {
+    const std::string airplay_inbox = paths::log_dir() + "/airplay_inbox.log";
+    paths::set_env("FR_AIRPLAY_INBOX_LOG", airplay_inbox);
+    FR_LOG_INFO("[APP] AirPlay 收件箱开启: {}", airplay_inbox);
+  } else {
+    paths::set_env("FR_AIRPLAY_INBOX_LOG", "");
   }
 
   if (!single_instance::acquire()) {
@@ -393,7 +416,7 @@ int main(int argc, char** argv) {
                 quit_after_sec);
   fr::update::UpdateService updater;
   updater.start(cfg.update, updater_version, paths::config_file());
-  // d83：托盘模式下启动即隐窗。先隐再跑 mpv/DMR 初始化（全程不闪现）；
+  // d83：托盘模式下启动即隐窗。先隐再跑播放后端/DMR 初始化（全程不闪现）；
   // 若托盘装载失败，后面恢复显示。渲染循环对隐藏窗口照常工作。
   // d91：全部显隐一律走 window.hide_window()/show_window() 包装 —— 它们负责
   // 与渲染线程的交换闸门握手，直接调 glfwHideWindow 会踩 Wayland 竞态（见 ledger d91）。
@@ -435,14 +458,21 @@ int main(int argc, char** argv) {
 
   // —— 播放 + DMR（主线程持有状态机）——
   EventBus bus;
+  // ★d581：把"投递即唤醒"接到窗口事件循环。libupnp / UxPlay 的 lib 回调线程
+  //   调用 publish_dmr / publish_airplay 后立刻 glfwPostEmptyEvent，主循环的
+  //   glfwWaitEventsTimeout（空闲 50ms）当场返回，命令当轮就执行 ——
+  //   投屏"手机点下去 → 首帧上屏"这一段里不再有最多 50ms 的白等。
+  //   主循环停止后回调仍在（进程收尾期），glfwPostEmptyEvent 在 GLFW 终止后不再被调
+  //   （stop 在窗口销毁前完成），故无需注销。
+  bus.set_wake_cb([] { glfwPostEmptyEvent(); });
   PlayerController player(bus, cfg);
   if (!player.init()) {
-    FR_LOG_ERROR("[APP] mpv 初始化失败（继续运行，投屏不可用）");
+    FR_LOG_ERROR("[APP] 播放后端初始化失败（继续运行，投屏不可用）");
   }
   // ★d425：画面填充模式（player.fit_mode 持久偏好，默认自动）。d427：皮肤不再
   //   参与填充 —— 原 d184 的 set_panscan(stageCover) 路径退役（FIT_MODE_PLAN §三.7）。
   player.set_fit_mode(cfg.player_fit_mode);
-  // d196：留边底色 = 皮肤 stageBg（contain 时 letterbox 不再是 mpv 默认黑）
+  // d196：留边底色 = 皮肤 stageBg（contain 时 letterbox 用舞台底色，不是死黑）
   auto stage_bg_rgb = [](const NVGcolor& c) {
     char b[8];
     auto q = [](float v) { int x = (int)(v * 255.0f + 0.5f); return x < 0 ? 0 : (x > 255 ? 255 : x); };
@@ -466,7 +496,7 @@ int main(int argc, char** argv) {
     FR_LOG_INFO("[APP] 音量恢复 {}{}（settings.json: player.*）", cfg.player_volume,
                 cfg.player_muted ? " 静音" : "");
   }
-  // d169：恢复持久化的倍速（player.speed）。mpv speed 是全局属性，启动设一次即
+  // d169：恢复持久化的倍速（player.speed）。倍速是全局属性，启动设一次即
   // 对后续所有 loadfile 生效（含后端降级重载），无需在文件加载后再补。
   if (cfg.player_speed != 1.0) {
     DmrCommand sc;
@@ -479,7 +509,7 @@ int main(int argc, char** argv) {
 #ifdef FR_AIRPLAY
   // d269：AirPlay 门面（失败仅 WARN 不致命，与 dmr.start 同待遇；D6 会话互斥
   // ——两协议常驻监听，任意新投屏无条件接管，以最新投屏为播放内容）
-  cast::AirplaySource airplay(bus, cfg);
+  cast::AirplaySource airplay(bus, cfg, &player);
 #endif
   // —— 多网卡（v0.5.0 / d110）：把参与 SSDP/HTTP 的候选接口全列出来 ——
   // 排查「控制点搜不到设备」的第一现场就是「选错了网卡」，此前只能靠猜（本机真被
@@ -509,6 +539,92 @@ int main(int argc, char** argv) {
     FR_LOG_WARN("[APP] AirPlay 启动失败（mDNS/端口），DLNA 继续运行");
   }
 #endif
+
+  // —— FR_FAKE_LIVE=<Annex-B 文件>：无手机自检直播链（M2 的离线等价物）——
+  // 走的是和 AirPlay 完全相同的路径：投一条 SetUri("airplay://live", hint="live")
+  // 让状态机进 PLAYING，再按 30fps 把文件里的 AU 推给 MediaSink（= appsrc）。
+  // 用来在没有 iPhone 的机器上验证 appsrc→硬解→GL→UI 整链，以及 flush/停止。
+  std::atomic<bool> fake_live_run{false};
+  std::thread fake_live_thr;
+  if (const char* fake_path = std::getenv("FR_FAKE_LIVE"); fake_path && *fake_path) {
+    std::string path = fake_path;
+    fake_live_run.store(true, std::memory_order_release);
+    fake_live_thr = std::thread([&player, &bus, &fake_live_run, path] {
+      // 等渲染线程把 GL 交给 GstGL（attach_gl 之后 push 才会建链）
+      for (int i = 0; i < 20 && fake_live_run.load(); ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      std::string raw;
+      if (!platform::read_text_file(path, &raw)) {
+        FR_LOG_ERROR("[FAKE] 打不开 {}", path);
+        return;
+      }
+      std::vector<uint8_t> bytes(raw.begin(), raw.end());
+      // Annex-B → AU 分组：appsrc 声明 alignment=au，一个 buffer 必须是一整帧。
+      // 先按起始码切 NAL（记起始码偏移与 nal_unit_type），再按 H.264 的 AU 规则合并：
+      // 一帧可由多个 slice NAL 组成（x264enc 默认按线程切 slices），只有
+      // first_mb_in_slice == 0（ue(v) 首比特为 1）才代表新图像；VCL 之后遇到
+      // AUD(9)/SPS(7)/PPS(8)/SEI(6) 同样开新 AU。
+      struct Nal { size_t sc; size_t payload; size_t end; int type; };
+      std::vector<Nal> nals;
+      size_t sc = std::string::npos;
+      size_t payload = 0;
+      for (size_t i = 0; i + 3 <= bytes.size(); ++i) {
+        if (bytes[i] == 0 && bytes[i + 1] == 0 && bytes[i + 2] == 1) {
+          if (sc != std::string::npos)
+            nals.push_back({sc, payload, i, bytes[payload] & 0x1f});
+          sc = i;
+          payload = i + 3;
+          if (payload < bytes.size() && bytes[payload] == 0) {  // 4 字节起始码
+            ++payload;
+            ++i;
+          }
+        }
+      }
+      if (sc != std::string::npos && payload < bytes.size())
+        nals.push_back({sc, payload, bytes.size(), bytes[payload] & 0x1f});
+
+      std::vector<std::pair<size_t, size_t>> aus;
+      size_t au_begin = std::string::npos;
+      bool au_has_vcl = false;
+      for (const auto& n : nals) {
+        const bool vcl = (n.type == 1 || n.type == 5);
+        const bool new_pic =
+            vcl && n.payload + 1 < bytes.size() && (bytes[n.payload + 1] & 0x80) != 0;
+        const bool boundary =
+            au_has_vcl &&
+            ((vcl && new_pic) || n.type == 6 || n.type == 7 || n.type == 8 || n.type == 9);
+        if (boundary) {
+          aus.emplace_back(au_begin, n.sc - au_begin);
+          au_begin = n.sc;
+          au_has_vcl = false;
+        }
+        if (au_begin == std::string::npos) au_begin = n.sc;
+        if (vcl) au_has_vcl = true;
+      }
+      if (au_begin != std::string::npos) aus.emplace_back(au_begin, bytes.size() - au_begin);
+      FR_LOG_INFO("[FAKE] 直播自检：{} 个 NAL → {} 个 AU，{} 字节", nals.size(), aus.size(),
+                  bytes.size());
+
+      DmrCommand c;
+      c.type = DmrCommand::Type::SetUri;
+      c.source = CastSource::AirPlay;
+      c.uri = "airplay://live";
+      c.load_format = "live";
+      c.title = "FAKE LIVE";
+      bus.publish_dmr(c);
+      // 等状态机把 SetUri 落到 backend（load_uri 建好 live 管线）再推第一帧：
+      // 抢在前面 push 会自己建一条管线，随后被 load_uri 的 teardown 拆掉，数据全丢。
+      std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+      int64_t pts = 0;
+      for (const auto& au : aus) {
+        if (!fake_live_run.load(std::memory_order_acquire)) break;
+        player.push_video(bytes.data() + au.first, au.second, pts, true);
+        pts += 33'333'333;
+        std::this_thread::sleep_for(std::chrono::milliseconds(33));
+      }
+      FR_LOG_INFO("[FAKE] 直播自检推流结束（{} 帧）", aus.size());
+    });
+  }
   keep_awake::set(true);
 
   // —— 网络自愈（★d510）——
@@ -576,6 +692,9 @@ int main(int argc, char** argv) {
   render.set_show_video_fps(cfg.ui_show_video_fps);
   render.set_show_info(cfg.ui_show_info);
   render.set_cast_auto_fullscreen(cfg.ui_cast_auto_fullscreen);
+  // d610：音频波纹类型初值（settings.json player.visualizer；缺省 1 = 环形脉冲）
+  render.set_visualizer(cfg.player_visualizer);
+  FR_LOG_INFO("[APP] 音频波纹初值 = {}", cfg.player_visualizer);
   // v0.6.1 d342：窗口置顶勾选初值（渲染线程镜像；窗口侧 set_floating 在 create 后同步）
   render.set_always_on_top(cfg.ui_always_on_top);
   // v0.6.1 d346：窗口缩放档位初值 100%（用户体感默认；会话级，不持久化）
@@ -596,7 +715,7 @@ int main(int argc, char** argv) {
   // 失败不致命：预览退化为占位框。worker 线程不碰 GL，先于渲染线程启动无碍。
   ThumbPreview thumb;
   // FR_NO_THUMB=1：临时二分开关（排查渲染崩溃用）
-  if (!getenv("FR_NO_THUMB") && thumb.init(paths::app_data_dir() + "/cache/thumb")) {
+  if (!getenv("FR_NO_THUMB") && thumb.init()) {
     render.set_thumb(&thumb);
   } else {
     FR_LOG_WARN("[APP] 缩略图预览初始化失败（悬停进度条无预览图）");
@@ -608,7 +727,7 @@ int main(int argc, char** argv) {
   //   判据 = 心跳停滞 + IsHungAppWindow 为真（拖拽窗口那种合法模态循环不误报）。
   crash_dump::start_hang_watchdog(window.native_handle(), 5000);
 
-  // —— d74 剪贴板链接 → mpv 探测 → 提示条（settings.json: clipboard.play）——
+  // —— d74 剪贴板链接 → 可播性探测 → 提示条（settings.json: clipboard.play）——
   // Win 事件模式（系统级监听，免前台）；Linux/macOS 返回 false → 主循环 1s 轮询。
   UrlProbe url_probe;
   bool clip_event_mode = false;
@@ -655,10 +774,10 @@ int main(int argc, char** argv) {
   bool pip_mode = false;
   // v0.6.1 d350：画面缩放/平移状态（渲染侧，窗口不动）——Ctrl+↑↓/Ctrl+滚轮 ±1%
   //（50–500%，锚点 = 画面中心）；Ctrl+左键拖拽 = 平移画面（手抓画面，查看被裁
-  // 部分）。实现 = mpv `video-zoom` / `video-pan-x|y`（正交于 panscan 填充，
+  // 部分）。实现 = 后端 zoom / pan（fit_math）（正交于 panscan 填充，
   // d184/d281）——纯渲染属性，DLNA 直链/AirPlay 回流/HLS 三路径统一生效，
   // SOAP/GENA/镜像数据流零感知（协议面结论记 d350 台账）。
-  // 会话级：新会话/会话结束重置 100%/零平移（mpv 侧 load_uri 已重置属性，main
+  // 会话级：新会话/会话结束重置 100%/零平移（后端 load_uri 已重置属性，main
   // 侧经快照边沿同步——见主循环）。100% 时无可平移内容：Ctrl+左键不进 pan。
   int video_zoom_pct = 100;
   double video_pan_x = 0.0, video_pan_y = 0.0;
@@ -720,6 +839,15 @@ int main(int argc, char** argv) {
     *ox = int(x) + wx;
     *oy = int(y) + wy;
   };
+  // 拖拽锚点（移动与缩放共用一份，d562）：全局光标优先，失败回退物理换算
+  auto anchor_drag = [&](int wx, int wy, int ww, int wh) {
+    if ((drag_global = WindowGLFW::global_cursor(&drag_gx0, &drag_gy0))) {
+      drag_px0 = float(drag_gx0); drag_py0 = float(drag_gy0);
+    } else {
+      drag_px0 = in.mx + wx; drag_py0 = in.my + wy;
+    }
+    drag_wx0 = wx; drag_wy0 = wy; drag_ww0 = ww; drag_wh0 = wh;
+  };
   auto win_drag_start_move = [&]() {
     if (win_move_system) return;                     // 已交给合成器，勿重复抓取
     // d90：Wayland 下本地跟手无效（协议不允许客户端定位窗口）→ 优先把移动整体
@@ -734,24 +862,14 @@ int main(int argc, char** argv) {
     window.pos_size(&wx, &wy, &ww, &wh);
     // 锚点二选一：全局光标（X11 首选，与窗口位置无关）失败则回退物理换算。
     // 全局成功时把 px0/py0 直接覆写为全局值 —— 两条路径共用同一套 dx/dy 数学。
-    if ((drag_global = WindowGLFW::global_cursor(&drag_gx0, &drag_gy0))) {
-      drag_px0 = float(drag_gx0); drag_py0 = float(drag_gy0);
-    } else {
-      drag_px0 = in.mx + wx; drag_py0 = in.my + wy;
-    }
-    drag_wx0 = wx; drag_wy0 = wy; drag_ww0 = ww; drag_wh0 = wh;
+    anchor_drag(wx, wy, ww, wh);
   };
   auto win_drag_start_resize = [&](WindowGLFW::WinEdge e) {
     win_resize_drag = true;
     resize_edge = e;
     int wx, wy, ww, wh;
     window.pos_size(&wx, &wy, &ww, &wh);
-    if ((drag_global = WindowGLFW::global_cursor(&drag_gx0, &drag_gy0))) {
-      drag_px0 = float(drag_gx0); drag_py0 = float(drag_gy0);
-    } else {
-      drag_px0 = in.mx + wx; drag_py0 = in.my + wy;
-    }
-    drag_wx0 = wx; drag_wy0 = wy; drag_ww0 = ww; drag_wh0 = wh;
+    anchor_drag(wx, wy, ww, wh);
     window.set_resizing(true);                       // 渲染线程：缩放中冻结 FBO 重建
   };
 
@@ -805,13 +923,9 @@ int main(int argc, char** argv) {
   const platform::InstallShape upd_shape = platform::detect_install_shape();
   FR_LOG_INFO("[UPD] 运行形态 = {}", platform::install_shape_name(upd_shape));
 
+  // 固定缓冲拷贝：与 update_service 的 copy_fixed 同一实现（d569 收敛到 str_util）。
   auto upd_copy = [](char* dst, size_t cap, const char* src) {
-    if (dst == nullptr || cap == 0) return;
-    if (src == nullptr) {
-      dst[0] = '\0';
-      return;
-    }
-    std::snprintf(dst, cap, "%s", src);
+    copy_truncated(dst, cap, src != nullptr ? std::string_view(src) : std::string_view());
   };
   auto upd_size_text = [](long long bytes) -> std::string {
     char b[24];
@@ -1075,7 +1189,7 @@ int main(int argc, char** argv) {
       return;
     }
     // —— v0.6.1 d350：Ctrl+左键拖拽 = 平移画面（手抓画面 1:1 跟手）——
-    // pan 单位 = viewport 宽高比（mpv video-pan-x|y）；除 zoom 使放大 N 倍时
+    // pan 单位 = viewport 宽高比（按视口宽高比）；除 zoom 使放大 N 倍时
     // 拖拽 N 倍距离对应画面同像素位移。方向假设「正 = 画面随鼠标同向移动」，
     // 符号如与真机体感相反，翻转 dx/dy 符号即可（d350 台账记验证项）。
     if (pan_drag) {
@@ -1510,8 +1624,8 @@ int main(int argc, char** argv) {
     FR_LOG_INFO("[APP] 窗口缩放 {}% → {}x{}（物理，含顶栏 {:.0f}）", pct, (int)ww, (int)wh,
                 top_h);
   };
-  // v0.6.1 d350：画面缩放统一入口：clamp 50–500 → mpv video-zoom → OSD kind6。
-  // ★d351 修正映射：mpv video-zoom 是 2 的幂指数标度（0=适配基准，1=2 倍，-1=半），
+  // v0.6.1 d350：画面缩放统一入口：clamp 50–500 → 后端 zoom → OSD kind6。
+  // ★d351 修正映射：zoom 是 2 的幂指数标度（0=适配基准，1=2 倍，-1=半），
   // d350 误按线性倍率直传（100% → 1.0 = 放大 2 倍、50% → 0.5 仍 1.41 倍），用户
   // 实测「100% 已放大、50% 不缩小」即此因。现统一 log2 换算：100% → 0（原大）。
   // 缩回 100% 时平移归零（无内容可平移）。不持久化（会话级，重置见主循环边沿）。
@@ -1981,6 +2095,20 @@ int main(int argc, char** argv) {
         render.set_fit_mode(m);
         FR_LOG_INFO("[APP] 画面填充模式 = {}（已落盘）",
                     m == 0 ? "自动" : m == 1 ? "铺满" : m == 2 ? "完整画面" : "拉伸");
+        break;
+      }
+      case UiIntent::Kind::Visualizer: {
+        // d610：音频波纹类型（右键「音频波纹」子菜单；0 关 / 1..6 六型）。
+        // 真值 = settings.json player.visualizer（缺省 = 1，见 d609）；此处运行值 +
+        // 落盘（字符串）+ 回推渲染线程勾选镜像。有画面（镜像/视频）时不绘制，
+        // 但配置照写——回到音频会话自动沿用（规格 §六）。
+        const int v = std::clamp((int)std::lround(it.value), 0, 6);
+        static const char* const kKeys[] = {"off",     "rings", "bars", "pulse",
+                                            "dots",    "ripple", "glow"};
+        cfg.player_visualizer = v;
+        Config::patch(paths::config_file(), {{"player", "visualizer", kKeys[v]}});
+        render.set_visualizer(v);
+        FR_LOG_INFO("[APP] 音频波纹 = {}（已落盘）", kKeys[v]);
         break;
       }
       case UiIntent::Kind::ToggleHelp:
@@ -2504,7 +2632,7 @@ int main(int argc, char** argv) {
     // ★d432：挂起解码档已随本次 SetUri 的 loadfile 生效 → 补一次「已生效」OSD。
     if (const int m = player.take_hwdec_applied_notice(); m >= 0)
       show_osd(3, decode_osd_id(m));
-    // 2) 状态机泵（mpv 事件 → 转移 + 快照发布）
+    // 2) 状态机泵（后端事件 → 转移 + 快照发布）
     // ★d281：先把「舞台宽高比」交给播放器（镜像自适应填充判据）。舞台 = 窗口逻辑尺寸
     //   − 顶栏（顶栏只在非全屏时占位，与 render_loop.cpp 的 stage_top 同一规则）。
     //   只读窗口属性、只写播放器一个 double，无锁无分配；窗口缩放/全屏切换即时生效。
@@ -2533,6 +2661,17 @@ int main(int argc, char** argv) {
           break;
         case AirplayEvent::Kind::MirrorStarted:
           FR_LOG_INFO("[APP] AirPlay 镜像开始");
+          // 抢占仲裁：AirPlay 与 DLNA 共用同一条播放后端（media_sink 契约）。
+          // 镜像开始时若还挂着上一场投屏会话，先把它按 Stop 收尾（固化进度 + 发最终
+          // NOTIFY），避免两路同时往一条管线里灌：真机症状是旧 VOD 管线吃掉 AirPlay
+          // 首帧 IDR，随后 live 建链却永远等不到关键帧（帧在进、0 出画、窗口透明）。
+          if (bus.snapshot().has_session) {
+            DmrCommand stop;
+            stop.type = DmrCommand::Type::Stop;
+            stop.source = CastSource::AirPlay;
+            bus.publish_dmr(stop);
+            FR_LOG_INFO("[APP] 抢占：上一场投屏会话先收尾（AirPlay 镜像接管画面）");
+          }
           break;
         case AirplayEvent::Kind::MirrorStopped:
           FR_LOG_INFO("[APP] AirPlay 镜像结束");
@@ -2607,17 +2746,17 @@ int main(int argc, char** argv) {
       }
     }
     // d52：版本不变复用缓存（版本由 publish_player 唯一写点推进，版本同 = 内容同）
-    PlaybackSnapshot snap;
+    PlaybackSnapshot snap_new;
     {
       const uint64_t ver = bus.snapshot_version();
-      if (ver == snap_ver_seen) {
-        snap = snap_cache;
-      } else {
-        snap = bus.snapshot();
-        snap_cache = snap;
+      if (ver != snap_ver_seen) {
+        snap_new = bus.snapshot();
+        snap_cache = snap_new;
         snap_ver_seen = ver;
       }
     }
+    // d562：版本未变直接引用缓存（主循环活跃期 ~125 次/秒，旧写法每轮整份拷贝 6 个字符串）
+    const PlaybackSnapshot& snap = snap_cache;
     // 6.7) v0.6.4 d460：更新快照 → 弹窗（O(1) 复制；网络/哈希/写盘全在工作线程）
     {
       upd_snap = updater.snapshot();
@@ -2668,12 +2807,10 @@ int main(int argc, char** argv) {
       prev_session = snap.has_session;
       prev_uri = snap.uri;
     }
-    {
-      // d368（用户拍板）：画中画不再随「画面消失」（播放结束/停止）自动退回
-      // 窗口模式 —— 与 d366 重投屏原地续播同构：小窗空态（EmptyWaiting 待机
-      // 画面）持续等待下一轮投屏；退出画中画只走手动单击小窗。
-      // 原 pip_had_picture 自动退出逻辑随之移除（变量已删）。
-    }
+    // d368（用户拍板）：画中画不再随「画面消失」（播放结束/停止）自动退回
+    // 窗口模式 —— 与 d366 重投屏原地续播同构：小窗空态（EmptyWaiting 待机
+    // 画面）持续等待下一轮投屏；退出画中画只走手动单击小窗。
+    // 原 pip_had_picture 自动退出逻辑随之移除（变量已删）。
 
     // 7) 面板醒睡推进 + 光标显隐（d36）
     //    转睡：idle 超过显示+淡出时长后进入睡眠，防抖基准点重置为当前位置。
@@ -2776,7 +2913,7 @@ int main(int argc, char** argv) {
   // Close 意图路径在 exec_intent 里已隐），网络收尾照旧在后台执行。
   window.hide_window();
   tray::remove();        // d81：撤托盘图标（真退出的唯一路径已到，隐托盘态同达此处）
-  url_probe.shutdown();  // d74：探测 worker + mpv 句柄（在 player.shutdown 前后皆可，无共享状态）
+  url_probe.shutdown();  // d74：探测 worker + 后端句柄（在 player.shutdown 前后皆可，无共享状态）
   // d146 P5：退出兜底 —— 几何再落盘一次（去抖可能还没到点）
   // d439：画中画 / 全屏 / 最大化态下当前矩形不是用户认可的普通窗口矩形，不落盘。
   if (geo_valid && !pip_mode && !window.fullscreen() && !window.maximized() &&
@@ -2791,18 +2928,20 @@ int main(int argc, char** argv) {
   // 顺序关键：先停渲染线程（释放 GL 资源、交还上下文），再动窗口/播放器。
   // ★d523：渲染线程可能僵死在 Wayland/EGL 交换里（合成器停发帧回调 →
   // eglSwapBuffers 永不返回，真机实锤）—— join 限时 5s，超时放弃等待，收尾
-  // 段尾部走 std::_Exit 强制退出（GL/mpv 终结会与卡死线程互踩，全部跳过）。
+  // 段尾部走 std::_Exit 强制退出（GL/GStreamer 终结会与卡死线程互踩，全部跳过）。
   const bool render_joined = render.stop();
   thumb.shutdown();  // 渲染线程已停（或已放弃等待），不再读结果槽；先停 worker 再销毁 mpv
 
 #ifdef FR_AIRPLAY
   // d269：先拆 AirPlay（raop_destroy 含 httpd 停止 + mDNS goodbye 发 farewell），
-  // 再收尾 mpv/DMR —— 断连事件先于播放侧停止，避免 lib 回调线程撞上 shutdown。
+  // 再收尾播放后端/DMR —— 断连事件先于播放侧停止，避免 lib 回调线程撞上 shutdown。
   airplay.stop();
 #endif
 
   // 任何形式的窗口关闭都推送"投屏结束"：
   // Stop（R5 进度快照固化）→ STOPPED → dmr.tick 冲出最终 NOTIFY → BYEBYE
+  fake_live_run.store(false, std::memory_order_release);
+  if (fake_live_thr.joinable()) fake_live_thr.join();
   {
     DmrCommand stop_cmd;
     stop_cmd.type = DmrCommand::Type::Stop;
@@ -2813,7 +2952,7 @@ int main(int argc, char** argv) {
   keep_awake::set(false);
   dmr.stop();
   if (render_joined) {
-    // ★d523：渲染线程僵死时跳过 —— mpv_terminate_destroy 需等渲染线程让出
+    // ★d523：渲染线程僵死时跳过 —— 后端销毁需等渲染线程让出
     // render context（卡死的线程永远等不到）；音频由 _Exit 随进程终止。
     player.shutdown();
   }

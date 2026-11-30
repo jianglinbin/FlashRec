@@ -7,20 +7,17 @@
 #include <utility>
 #include <vector>
 
-#include <mpv/client.h>
-
 #include "app/config.h"
 #include "app/log.h"
 #include "app/str_util.h"
-#include "cast/cast_contract.h"  // d281：kLoopbackUriPrefix（回流 URI 判据，与 mpv_bridge 同源）
+#include "cast/cast_contract.h"  // d281：kLiveUriPrefix（回流 URI 判据）
+#include "player/fit_math.h"
+#include "player/gst/gst_player.h"
+#include "app/time_util.h"
 
 namespace fr {
 
 namespace {
-double mono_now() {
-  using namespace std::chrono;
-  return duration_cast<duration<double>>(steady_clock::now().time_since_epoch()).count();
-}
 
 const char* hwdec_mode_name(int mode) {
   switch (mode) {
@@ -37,24 +34,24 @@ PlayerController::PlayerController(EventBus& bus, const Config& cfg) : bus_(bus)
 PlayerController::~PlayerController() { shutdown(); }
 
 bool PlayerController::init() {
-  mpv_ = std::make_unique<MpvBridge>();
-  if (!mpv_->init()) return false;
-  mpv_->set_event_cb([this](const MpvEvent& e) { on_mpv_event(e, mono_now()); });
+  backend_ = std::make_unique<GstPlayer>();
+  if (!backend_->init()) return false;
+  backend_->set_event_cb([this](const BackendEvent& e) { on_backend_event(e, mono_now()); });
   snap_.volume = 100;
   FR_LOG_INFO("[DMR] 状态机就绪（Idle）");
   return true;
 }
 
 void PlayerController::shutdown() {
-  if (mpv_) mpv_->shutdown();
+  if (backend_) backend_->shutdown();
 }
 
 // ---------------- 主循环入口 ----------------
 
 void PlayerController::tick(double now) {
   now_ = now;
-  if (!mpv_) return;
-  mpv_->pump();  // mpv 事件 → on_mpv_event → 转移（不变量 4：全程主线程）
+  if (!backend_) return;
+  backend_->pump();  // 后端事件 → on_backend_event → 转移（不变量 4：全程主线程）
 
   // ★d279 端到端延迟探针（只对回环实时流）；★d283 改由 tick 驱动 —— 旧实现挂在
   //   time-pos 属性事件上，而该事件要等 mpv 开播才发，于是「起播 7.5s」整段落在观测
@@ -65,140 +62,46 @@ void PlayerController::tick(double now) {
   //   客户端编码与网络。判断依据：
   //     积压 ≈ 起播缺口且不再涨 → 起播一次性损失（追帧/提前起播可解）
   //     积压随流长度持续爬升     → 接收端某处真积压（配合 cache-dur 细分）
+  // 端到端延迟探针（只对回环实时流）：接收端积压 =（墙钟 − 本次 load 墙钟）− position。
+  // GStreamer 下三个量都能直接读：position=GstQueryPosition、缓存=queue 累计 level、
+  // apts=音频 sink 的 pad probe；不再需要 mpv 的 16 项属性拼图。
   if (live_start_wall_ > 0.0 && now >= live_probe_next_) {
     const bool transitional = snap_.state == TransportState::Transitioning;
     live_probe_next_ = now + (transitional ? 0.25 : 1.0);
-    const double elapsed = live_start_wall_ > 0.0 ? now - live_start_wall_ : 0.0;
+    const double elapsed = now - live_start_wall_;
+    const Telemetry t = backend_->telemetry();
     const double pos = snap_.position;
-    char posbuf[32];
-    if (pos >= 0.0) snprintf(posbuf, sizeof(posbuf), "%.3f", pos);
-    else snprintf(posbuf, sizeof(posbuf), "no-pos");
-    // ★d299 断流检测：客户端断开后 `流经过`仍按墙钟走表，而 time-pos 冻住
-    //   ⇒ 「接收端积压」会线性涨到几十秒，**那是记账假象、不是延迟**（d299 定性）。
-    //   判据：apts 连续 3 次采样不动（≤0.001s）且 eof 未到 ⇒ 已无数据流入。
-    //   此时**停打积压**并明确输出「已断流」，避免后人拿它当延迟证据。
-    //   ★d479 补充：paused-for-cache=yes（HLS 缓冲中）不算断流 —— 分片拉取期
-    //   apts 冻结是常态，3s 缓冲不该误判成断流停测。
-    const double apts_now = std::atof(mpv_->get_prop("audio-pts").c_str());
-    const bool frozen_apts = live_probe_last_apts_ >= 0.0 &&
-                             std::fabs(apts_now - live_probe_last_apts_) <= 0.001;
-    // ★d492：用户暂停（pause=yes）时 apts 冻结是**合法状态**，不得计入断流——
-    //   复测实证：手机端暂停 3s ⇒ 断流判定误触发 ⇒ 探针停测且本会话无人复位
-    //   （file_loaded 才重置）⇒ 暂停过一次遥测全程失明。pause 期间
-    //   stall 计数清零；真正的客户端断流（pause=no 而 apts 冻结）判据不变。
-    const bool user_paused = mpv_->get_prop("pause") == "yes";
-    live_probe_stall_ = (frozen_apts && !user_paused) ? live_probe_stall_ + 1 : 0;
-    live_probe_last_apts_ = apts_now;
-    const bool buffering =
-        mpv_->get_prop("paused-for-cache") == "yes";  // ★d479：HLS 拉片缓冲中
-    const bool stream_dead =
-        live_probe_stall_ >= 3 && std::string(mpv_->get_prop("eof-reached")) != "yes" &&
-        !buffering;
+    const bool frozen = live_probe_last_apts_ >= 0.0 && t.audio_pts >= 0.0 &&
+                        std::fabs(t.audio_pts - live_probe_last_apts_) <= 0.001;
+    // 用户暂停/缓冲中 apts 冻结是合法状态，不计入断流（d492/d479 教训沿用）。
+    live_probe_stall_ = (frozen && !t.pause && !t.buffering) ? live_probe_stall_ + 1 : 0;
+    live_probe_last_apts_ = t.audio_pts;
+    const bool stream_dead = live_probe_stall_ >= 3 && !t.eof && !t.buffering;
     if (stream_dead) {
-      FR_LOG_INFO("[MPV] 延迟探针: 已断流（apts 连续 {}s 未推进，eof未到）—— 停止累计积压"
-                  "（此前的『接收端积压』是记账假象，不是延迟）", live_probe_stall_);
-      live_start_wall_ = 0.0;  // 复位，下次会话重新起算（d299）
+      FR_LOG_INFO("[GST] 延迟探针: 已断流（apts 连续 {}s 未推进，eof未到）—— 停止累计积压",
+                  live_probe_stall_);
+      live_start_wall_ = 0.0;
       return;
     }
-    // ★d302 延迟分解：把「数据侧」与「显示侧」的差直接打出来，替代只能推算的
-    //   「接收端积压」。实测（17:37:15~17:17 三连采样）：
-    //     time-pos=163.688（冻住）demuxer-cache=166.748 接收端积压 1.480→2.486→3.489
-    //   ⇒ **数据已到 166.7s、只显示到 163.7s，正好差 3 秒且每秒涨 1 秒** ——
-    //     这就是用户观察到的「手机与播放器差好几秒」的直接来源。
-    //
-    //   三个量的含义（分工明确，不重复、不遗漏）：
-    //     已收数据位= demuxer-cache-time（demuxer 读到的**流内**位置）
-    //     显示位置   = time-pos（当前真正显示到哪）
-    //     ⇒ **数据侧延迟 = 已收数据位 − 显示位置**（要等多少秒才追得上）
-    //     ⇒ **墙钟差     = 流经过 − 已收数据位**（客户端+网络+我们自己的排队的总和）
-    //   两者相加 = 现有的「接收端积压」，但现在**每一段都能单独读**、可归因。
-    const double demux_pos = std::atof(mpv_->get_prop("demuxer-cache-time").c_str());
-    const bool has_demux = demux_pos > 0.0 && pos >= 0.0;
-    const double data_side = has_demux ? (demux_pos - pos) : -1.0;   // 数据侧延迟
-    const double wall_gap = has_demux ? (elapsed - demux_pos) : -1.0;  // 墙钟侧延迟
-    // 数据侧延迟取滑动最大值：用户感知的是「最坏的那几秒」，不是瞬时值。
+    const double demux_pos = t.has_demux ? t.demux_cache_time : -1.0;
+    const double data_side = (demux_pos > 0.0 && pos >= 0.0) ? demux_pos - pos : -1.0;
+    const double wall_gap = (demux_pos > 0.0) ? elapsed - demux_pos : -1.0;
     if (data_side >= 0.0) {
       live_data_side_ = data_side > live_data_side_ ? data_side : live_data_side_ * 0.98;
     }
-    // ★d322→d323：追赶控制器已移出探针块（独立 200ms 采样段，见下方）——
-    //   1s 采样对追赶而言太钝（响应慢 + 档位切换粒度粗）。
-    FR_LOG_INFO("[MPV] 延迟探针: 流经过={:.3f}s time-pos={} 接收端积压={:.3f}s "
-                "demuxer-cache={} cache-dur={} core-idle={} 加载={} 开播排队={} "
-                "pause={} vfps={} vpts={} apts={} eof={} vo-delayed={} "
-                "hwdec={} 解码丢帧={} 显示丢帧={} "
+    FR_LOG_INFO("[GST] 延迟探针: 流经过={:.3f}s time-pos={:.3f} 接收端积压={:.3f}s "
+                "cache={:.3f}s cache-dur={:.3f}s buffering={} pause={} vfps={:.2f} "
+                "vpts={:.3f} apts={:.3f} avsync={:.3f} eof={} hwdec={} 显示丢帧={} "
                 "| ★延迟分解 数据侧={}s 墙钟侧={}s 峰值={}s",
-                elapsed, posbuf,
-                pos >= 0.0 ? elapsed - pos : elapsed, mpv_->get_prop("demuxer-cache-time"),
-                mpv_->get_prop("demuxer-cache-duration"), mpv_->get_prop("core-idle"),
-                live_loaded_wall_ > 0.0 ? "yes" : "no",
-                live_firstpos_wall_ > 0.0 ? "yes" : "no",
-                // ★d287 冻结取证四件套：真机镜像「画面静止、没有声音」时 time-pos 恒 0，
-                //   而上面几个值分不清是三种死法中的哪一种 ——
-                //   pause=yes            → 根本没播（协议面/Play 未落到 mpv）
-                //   vfps/apts 在涨而 time-pos 不动 → 帧在出但时钟没推（同步源问题）
-                //   vfps=null 且 vo-delayed 不涨   → 显示链断在 mpv 之外（渲染泵没抽帧）
-                // ★vfps=estimated-vf-fps 是「视频是否真在显示」的权威闸：只有帧被显示
-                //   后才出值。video-pts 在同一条健康会话里实测就是 (null)（离线台
-                //   23:07 复测：apts 有值、画面正常，vpts 仍空），故不能单看它。
-                mpv_->get_prop("pause"), mpv_->get_prop("estimated-vf-fps"),
-                mpv_->get_prop("video-pts"),
-                mpv_->get_prop("audio-pts"), mpv_->get_prop("eof-reached"),
-                mpv_->get_prop("vo-delayed-frame-count"),
-                // ★d319（重落地）：卡顿归因三件套——hwdec 后端 / 解码丢帧（涨=
-                // 解码跟不上）/ 显示丢帧（涨=显示跟不上），与数据洞互相独立。
-                mpv_->get_prop("hwdec-current"),
-                mpv_->get_prop("decoder-frame-drop-count"),
-                mpv_->get_prop("frame-drop-count"),
+                elapsed, pos, pos >= 0.0 ? elapsed - pos : elapsed,
+                t.demux_cache_time, t.demux_cache_duration, t.buffering, t.pause,
+                video_stats().fps, t.video_pts, t.audio_pts, t.avsync, t.eof,
+                t.hwdec.empty() ? "n/a" : t.hwdec, t.dropped_frames,
                 data_side >= 0.0 ? std::to_string(data_side).c_str() : "n/a",
                 wall_gap >= 0.0 ? std::to_string(wall_gap).c_str() : "n/a",
                 live_data_side_ > 0.0 ? std::to_string(live_data_side_).c_str() : "n/a");
   }
 
-  // ★d323→d325：阈值细化（用户拍板数值）——触发阈值 = **缓冲垫厚度**：越低延迟
-  //   越低、抗网络抖动越弱（0.5s 级到达停顿会触底瞬停）。**非对称滞回**消边界
-  //   抖动：进入 0.6s / 退出 0.3s（200ms 采样下 B 抖动 ±0.3-0.5s，对称阈值会
-  //   在边界频繁切档）。
-  //   等级（B = 数据侧延迟 = demuxer-cache-time − time-pos；读窗 2s；★d325 首档
-  //   改 1.25×——1.1× 追动力不足，追赶期拖长）：
-  //     1.0×（未追赶）：B > 0.6s 进入 → 1.25×；B > 1.5s → 1.50×
-  //     追赶中：B ≤ 0.3s 退出 → 1.00×；0.3 < B ≤ 1.5 维持 1.25×
-  //   200ms 采样 = 追赶响应与视频帧距同量级，档位切换平滑无感。
-  if (now >= catchup_next_ && snap_.state == TransportState::Playing &&
-      snap_.source == CastSource::AirPlay &&
-      snap_.uri.rfind(cast::kLoopbackUriPrefix, 0) == 0) {
-    catchup_next_ = now + 0.2;
-    const double demux_pos = std::atof(mpv_->get_prop("demuxer-cache-time").c_str());
-    const double backlog = (demux_pos > 0.0 && snap_.position >= 0.0)
-                               ? (demux_pos - snap_.position)
-                               : 0.0;
-    constexpr double kEnterTh = 0.6;  // 进入追赶（滞回上沿）
-    constexpr double kExitTh = 0.3;   // 退出追赶（滞回下沿）
-    constexpr double kEscTh = 1.5;    // 1.25 → 1.50
-    double target;
-    if (catchup_speed_ > 1.0) {
-      // 追赶中：B ≤ 0.3s 才退出（滞回下沿）；未退出按 B 维持/升档
-      if (backlog <= kExitTh)
-        target = 1.0;
-      else if (backlog > kEscTh)
-        target = 1.5;
-      else
-        target = 1.25;
-    } else {
-      // 1.0×：B > 0.6s 进入追赶（先 1.25×，升档由后续采样按 B 升）
-      if (backlog > kEscTh)
-        target = 1.5;
-      else if (backlog > kEnterTh)
-        target = 1.25;
-      else
-        target = 1.0;
-    }
-    if (target != catchup_speed_) {
-      mpv_->set_speed(target);
-      FR_LOG_INFO("[MPV] 追赶控制器: 积压 {:.2f}s → 倍速 {:.2f}x{}", backlog,
-                  target, target > catchup_speed_ ? "（追赶）" : "（已追平）");
-      catchup_speed_ = target;
-    }
-  }
 
   // ★d514：DLNA 直播复判（仅语义）—— 初始片单极短被首判成 VOD 后，任何「边缘
   //   仍在推进」的证据（不可 seek / 时长增长 / 播放越过初始时长 / 缓冲越过初始
@@ -208,9 +111,9 @@ void PlayerController::tick(double now) {
       snap_.state == TransportState::Playing && snap_.source == CastSource::Dlna &&
       !snap_.is_live) {
     live_recheck_at_ = -1.0;  // 只判一次
-    const double dur = mpv_->get_duration();
-    const bool seekable = mpv_->get_seekable();
-    const double cache_dur = std::atof(mpv_->get_prop("demuxer-cache-duration").c_str());
+    const double dur = backend_->duration();
+    const bool seekable = backend_->seekable();
+    const double cache_dur = backend_->telemetry().demux_cache_duration;
     const bool grew = dur > live_recheck_dur0_ + 1.0;              // 时长仍在长
     const bool past = snap_.position > live_recheck_dur0_ + 0.5;   // 播过初始时长
     const bool bufover = cache_dur > live_recheck_dur0_ + 1.0;     // 缓冲越过片单
@@ -224,17 +127,13 @@ void PlayerController::tick(double now) {
     }
   }
 
-  // d151：GL→SW 降级后按位重载续播（渲染线程刚切的上下文拿不到帧，必须重载；
-  // 且 hwdec=no 只对后续 loadfile 生效）。放在 pump 之后：先消化既有事件，再发起重载。
-  reload_after_backend_switch();
-
   // TRANSITIONING 看门狗（不变量 5：15s 强制 STOPPED + ERROR）
   if (snap_.state == TransportState::Transitioning && transition_at_ > 0 &&
       now - transition_at_ > 15.0) {
     FR_LOG_ERROR("[DMR] [req#-] TRANSITIONING 超 15s，强制 STOPPED（防卡死）");
     // d273：强停前抓 mpv 诊断快照——流是否到达 mpv（filename/缓存）、轨是否建出
     //（track-list）、解码器是否认出编码（video-format/audio-codec）。黑屏无声排障关键。
-    FR_LOG_ERROR("[DMR] mpv 诊断快照: {}", mpv_->diag_snapshot());
+    FR_LOG_ERROR("[DMR] 后端诊断快照: {}", backend_->diag_snapshot());
     enter_stopped("transition-timeout", -1);
   }
 
@@ -252,7 +151,7 @@ void PlayerController::tick(double now) {
     FR_LOG_INFO("[DMR] [req#-] 直播重连尝试（剩余 {} 次，退避 {}s）", reconnect_left_,
                 (int)last_reconnect_delay_);
     (void)delay;
-    mpv_->load_uri(reconnect_uri_);
+    backend_->load_uri(reconnect_uri_);
   }
 
   // R5：进度保持期到期 → 清零回 Idle
@@ -272,19 +171,49 @@ void PlayerController::tick(double now) {
   //   竖屏镜像（498x1080 = 0.461）反过来：contain 恰好上下满、整屏不丢；cover 会把
   //   手机屏幕裁掉大半 —— 所以判决取"谁宽听谁"，不是无脑 cover。
   // 只在**判决变化**时下发 panscan，避免反复 reconfigure 抖动。
-  if (fit_mode_ == (int)FitMode::Auto && fit_auto_ && stage_aspect_ > 0.01 &&
+  if (fit_mode_ == (int)FitMode::Auto && fit_auto_ && geo_.stage_aspect > 0.01 &&
       now >= fit_probe_next_) {
     fit_probe_next_ = now + 0.5;
-    const double va = mpv_->video_aspect();
+    const double va = backend_->caps().aspect;
     if (va > 0.0) {
       // 阈值 0.5%：近平局时取 cover —— 此时两侧裁切量极小，且优先消灭源内黑边。
-      const double want = (va >= stage_aspect_ * 0.995) ? 1.0 : 0.0;
-      if (want != fit_applied_) {
-        fit_applied_ = want;
-        mpv_->set_panscan(want);
-        FR_LOG_INFO("[MPV] 镜像填充自适应: 视频比例={:.3f} 舞台比例={:.3f} → {}", va,
-                    stage_aspect_, want >= 0.5 ? "cover（铺满，裁两侧）" : "contain（保整屏，上下满）");
+      const int want = (va >= geo_.stage_aspect * 0.995) ? (int)FitMode::Cover
+                                                        : (int)FitMode::Contain;
+      if (want != (int)fit_applied_) {
+        fit_applied_ = (double)want;
+        geo_.fit_mode = want;
+        FR_LOG_INFO("[GST] 镜像填充自适应: 视频比例={:.3f} 舞台比例={:.3f} → {}", va,
+                    geo_.stage_aspect,
+                    want == (int)FitMode::Cover ? "cover（铺满，裁两侧）"
+                                                : "contain（保整屏，上下满）");
       }
+    }
+  }
+
+  // 位置真值：GStreamer 后端不推属性事件，tick 直接查询（发布仍 1s 节流）。
+  // R3：seek 期间不刷缓存位置，等落点确认（±0.6s）后一次刷新并强制发布。
+  if (snap_.has_session && snap_.state != TransportState::Stopped) {
+    const double p = backend_->position();
+    if (seek_pending_ >= 0.0) {
+      if (p >= 0.0 && std::fabs(p - seek_pending_) <= 0.6) {
+        snap_.position = p;
+        if (seek_t0_ > 0.0) {
+          FR_LOG_INFO("[GST] Seek 定位耗时 {:.0f}ms（目标 {}）", (mono_now() - seek_t0_) * 1000.0,
+                      format_hms_seconds(seek_pending_));
+          seek_t0_ = -1.0;
+        }
+        FR_LOG_INFO("[DMR] [req#-] Seek 完成确认 pos={}", format_hms_seconds(seek_pending_));
+        seek_pending_ = -1.0;
+        publish_position(true);
+      } else if (seek_t0_ > 0.0 && now - seek_t0_ > 10.0) {
+        // 兜底：10s 未落到目标（源不支持精确 seek）也要解锁位置发布
+        FR_LOG_WARN("[GST] Seek 10s 未确认，按当前位置解锁（p={:.2f}）", p);
+        if (p >= 0.0) snap_.position = p;
+        seek_pending_ = -1.0;
+        publish_position(true);
+      }
+    } else if (p >= 0.0) {
+      snap_.position = p;
     }
   }
 
@@ -292,84 +221,84 @@ void PlayerController::tick(double now) {
 }
 
 // ★d281：镜像自适应填充判据 —— 舞台宽高比由主循环推送（窗口逻辑尺寸；顶栏可见时排除）。
-// 只记录并让下一轮 tick 立刻重判；比例不变（同一窗口）时不触发任何动作。
+// GStreamer 时代它只是几何输入：不触发后端任何重配（§5.3）。
 void PlayerController::set_stage_aspect(double aspect) {
   if (aspect <= 0.01) return;
-  if (std::fabs(aspect - stage_aspect_) > 0.001) {
-    stage_aspect_ = aspect;
-    fit_probe_next_ = 0.0;  // 舞台变了（缩放/全屏）→ 立即重判一次
+  if (std::fabs(aspect - geo_.stage_aspect) > 0.001) {
+    geo_.stage_aspect = aspect;
+    fit_probe_next_ = 0.0;  // 舞台变了（缩放/全屏）→ 下一轮 tick 立即重判
   }
 }
 
-void PlayerController::render_frame(int fbo, int w, int h) {
-  if (mpv_ && snap_.picture_ready) mpv_->render_to_fbo(fbo, w, h, true);
+bool PlayerController::attach_gl() {
+  if (!backend_) return false;
+  return backend_->attach_gl();
 }
 
-// —— d124：软件渲染兜底（全在渲染线程；mpv_bridge 内已注释为什么必须这个线程）——
-bool PlayerController::switch_video_backend_if_needed() {
-  return mpv_ ? mpv_->switch_to_software_if_needed() : false;
+bool PlayerController::take_frame(VideoFrame* out) {
+  return backend_ && backend_->take_frame(out);
 }
 
-// —— d151：降级后的按位重载（主线程；切换由渲染线程完成，但播放语义只在此处改）——
-bool PlayerController::reload_after_backend_switch() {
-  return mpv_ ? mpv_->reload_after_backend_switch() : false;
+bool PlayerController::frame_pending() const { return backend_ && backend_->frame_pending(); }
+
+void PlayerController::release_frame() {
+  if (backend_) backend_->release_frame();
 }
 
-bool PlayerController::software_video() const { return mpv_ && mpv_->software_backend(); }
-
-bool PlayerController::render_sw_frame(int w, int h) {
-  if (!mpv_ || !snap_.picture_ready) return false;
-  return mpv_->render_sw(w, h);
+void PlayerController::report_gl_error() {
+  if (backend_) backend_->report_gl_error();
 }
 
-const unsigned char* PlayerController::sw_pixels() const {
-  return mpv_ ? mpv_->sw_pixels() : nullptr;
+// —— MediaSink：cast 数据面直通后端（lib 回调线程调用；后端自身负责线程安全）——
+void PlayerController::push_video(const uint8_t* data, size_t len, int64_t pts_ns,
+                                  bool keyframe) {
+  if (backend_) backend_->push_video(data, len, pts_ns, keyframe);
 }
 
-void PlayerController::report_gl_crash() {
-  if (mpv_) mpv_->report_gl_crash();
+void PlayerController::push_audio(const uint8_t* data, size_t len, int codec, int64_t pts_ns) {
+  if (backend_) backend_->push_audio(data, len, codec, pts_ns);
 }
 
-bool PlayerController::video_needs_render() {
-  return mpv_ ? mpv_->frame_update_pending() : false;
+void PlayerController::live_flush(bool flush_video, bool flush_audio) {
+  if (backend_) backend_->live_flush(flush_video, flush_audio);
 }
 
-void PlayerController::report_swap() {
-  if (mpv_) mpv_->report_swap();
+void PlayerController::set_live_video_codec(bool hevc) {
+  if (backend_) backend_->set_live_video_codec(hevc);
 }
 
-bool PlayerController::init_render(void* (*get_proc)(void* user, const char* name), void* user) {
-  if (!mpv_) return false;
-  return mpv_->init_render(get_proc, user);
+// d581：直播音频编码转发（ALAC/AAC-LC/AAC-ELD/PCM 各一套 appsrc caps）。
+void PlayerController::set_live_audio_codec(int ct) {
+  if (backend_) backend_->set_live_audio_codec(ct);
 }
 
-VideoStats PlayerController::video_stats() { return mpv_ ? mpv_->get_video_stats() : VideoStats{}; }
+VideoStats PlayerController::video_stats() {
+  return backend_ ? backend_->video_stats() : VideoStats{};
+}
 
-// v0.6.1 d343：视频显示尺寸转发（数字键缩放档位）。mpv 未就绪/无视频 = false。
+// v0.6.1 d343：视频显示尺寸转发（数字键缩放档位）。
+// d574：窗口尺寸只看**视频分辨率**（SAR 修正后的帧尺寸），不做任何像素/黑边判定。
 bool PlayerController::video_display_size(int* w, int* h) {
-  return mpv_ && mpv_->video_display_size(w, h);
+  return backend_ && backend_->video_display_size(w, h);
 }
 
-// v0.6.1 d350：画面缩放/平移转发（数字键/菜单窗口缩放之外的渲染侧能力）。
-void PlayerController::set_video_zoom(double z) {
-  if (mpv_) mpv_->set_video_zoom(z);
-}
+// v0.6.1 d350：缩放/平移 —— 现在只是合成几何量（fit_math），后端零感知。
+void PlayerController::set_video_zoom(double z) { geo_.zoom = z; }
 
 void PlayerController::set_video_pan(double x, double y) {
-  if (mpv_) mpv_->set_video_pan(x, y);
+  geo_.pan_x = x;
+  geo_.pan_y = y;
 }
 
-// v0.6.1 d353：解码方式选择（mpv API 收口规则）。
-// ★d432：AirPlay 会话一律挂起到下次会话 —— 镜像 H.264 每会话仅开头 1 个 IDR，
-//   d428~d431 已证明任何重载后的新解码器都只能从 P 帧接入，wait_idr 永不释放，
-//   画面永久冻结。此处连 hwdec 属性都不写，彻底不碰活动解码链。
+// v0.6.1 d353 / ★d432：解码方式选择。AirPlay 会话仍只挂起到下次会话
+// （镜像每会话仅 1 个 IDR，重载必冻结 —— 这条与后端无关，是流特性）。
 bool PlayerController::set_hwdec_mode(int mode) {
   if (mode < 0 || mode > 3) return true;
-  if (!mpv_) return true;
+  if (!backend_) return true;
 
   if (snap_.has_session && snap_.source == CastSource::AirPlay) {
     if (mode == active_hwdec_mode_.load(std::memory_order_relaxed)) {
-      pending_hwdec_mode_.store(-1, std::memory_order_relaxed);  // 点当前档 = 取消挂起
+      pending_hwdec_mode_.store(-1, std::memory_order_relaxed);
       FR_LOG_INFO("[DMR] AirPlay 会话中选当前解码档 {}，无需挂起", hwdec_mode_name(mode));
       return true;
     }
@@ -380,11 +309,7 @@ bool PlayerController::set_hwdec_mode(int mode) {
   }
 
   pending_hwdec_mode_.store(-1, std::memory_order_release);
-  if (snap_.has_session) {
-    mpv_->set_hwdec_mode(mode);   // DLNA/点播：立即生效（属性 + 按位重载）
-  } else {
-    mpv_->apply_hwdec_mode(mode);  // 无会话：只落属性，不重载残留 URI
-  }
+  backend_->set_hwdec_mode(mode);  // 有会话=重建解码链；无会话=仅记档
   active_hwdec_mode_.store(mode, std::memory_order_release);
   return true;
 }
@@ -401,48 +326,30 @@ int PlayerController::take_hwdec_applied_notice() {
   return hwdec_applied_notice_.exchange(-1, std::memory_order_acq_rel);
 }
 
-void PlayerController::set_panscan(double p) {
-  if (mpv_) mpv_->set_panscan(p);
-}
-
-// ★d425：画面填充模式（FIT_MODE_PLAN.md）。持久偏好：落盘与重启恢复在 main 侧，
-// 这里只管「立即应用到 mpv」——属性跨 loadfile 持久，随时可改；新会话由
-// handle_set_uri 按模式重下初值。
-//   Cover/Contain：keepaspect=yes + panscan 1/0。
-//   Stretch：keepaspect=no + panscan=0（变形填充本体在 mpv keepaspect）。
-//   Auto：keepaspect=yes，先按 contain 落底；镜像会话复位判决态让下一轮 tick
-//   （≤0.5s）按「视频比例 vs 舞台比例」重判，非镜像会话 tick 不轮询（恒 contain）。
+// ★d425：画面填充模式（FIT_MODE_PLAN.md）。GStreamer 时代不再下发任何后端属性，
+// 只改合成几何；Stretch 的「非等比」由 fit_math 的分支实现（替代 keepaspect=no）。
 void PlayerController::set_fit_mode(int mode) {
   if (mode < (int)FitMode::Auto || mode > (int)FitMode::Stretch) return;
   fit_mode_ = mode;
-  if (!mpv_) return;
-  if (mode == (int)FitMode::Stretch) {
-    mpv_->set_keep_aspect(false);
-    mpv_->set_panscan(0.0);
-  } else {
-    mpv_->set_keep_aspect(true);
-    mpv_->set_panscan(mode == (int)FitMode::Cover ? 1.0 : 0.0);
-    if (mode == (int)FitMode::Auto) {
-      fit_applied_ = -1.0;  // 复位 → 下一轮 tick 重判（仅镜像会话轮询）
-      fit_probe_next_ = 0.0;
-    }
+  geo_.fit_mode = mode;
+  if (mode == (int)FitMode::Auto) {
+    fit_applied_ = -1.0;  // 复位 → 下一轮 tick 重判（仅镜像会话轮询）
+    fit_probe_next_ = 0.0;
   }
-  FR_LOG_INFO("[MPV] 画面填充模式 → {}", mode == 0   ? "自动"
-                                        : mode == 1 ? "铺满"
-                                        : mode == 2 ? "完整画面"
-                                                    : "拉伸");
+  FR_LOG_INFO("[GST] 画面填充模式 → {}", mode == 0   ? "自动"
+                                              : mode == 1 ? "铺满"
+                                              : mode == 2 ? "完整画面"
+                                                          : "拉伸");
 }
 
-void PlayerController::set_background_color(const std::string& rgb_hex) {
-  if (mpv_) mpv_->set_background_color(rgb_hex);
-}
+void PlayerController::set_background_color(const std::string& rgb_hex) { geo_.bg = rgb_hex; }
 
 // ---------------- 指令处理 ----------------
 
 void PlayerController::on_command(const DmrCommand& cmd) {
   double now = mono_now();
   now_ = now;
-  if (!mpv_) return;
+  if (!backend_) return;
   switch (cmd.type) {
     case DmrCommand::Type::SetUri: handle_set_uri(cmd, now); break;
     case DmrCommand::Type::SetNextUri: handle_set_next_uri(cmd, now); break;
@@ -457,7 +364,7 @@ void PlayerController::on_command(const DmrCommand& cmd) {
     case DmrCommand::Type::AddAudioTrack:
       // d267 引入的镜像外挂配音轨指令；v0.6.3 退回后当前无人投递（枚举保留占位）。
       // 显式接住以满足 -Wswitch，未来恢复音轨并入时在此接线。
-      FR_LOG_WARN("[MPV] 忽略 AddAudioTrack（音轨并入当前未接线）");
+      FR_LOG_WARN("[GST] 忽略 AddAudioTrack（音轨并入当前未接线）");
       break;
   }
 }
@@ -483,7 +390,7 @@ void PlayerController::enter_stopped(const char* why, int req_id) {
   reconnect_uri_.clear();
   fit_auto_ = false;   // d281：会话结束，填充策略回到皮肤 fit
   fit_applied_ = -1.0;
-  mpv_->set_pause(true);  // 停止后 mpv 静默挂起，保持最后画面 2s（R5）
+  backend_->set_pause(true);  // 停止后后端静默挂起，保持最后画面 2s（R5）
   apply_state(TransportState::Stopped, why, req_id);
   publish_media();
   FR_LOG_INFO("[DMR] [req#{}] 进度快照固化 pos={} dur={} 保持期 {}s", req_id,
@@ -495,7 +402,7 @@ void PlayerController::clear_session(const char* why) {
   snap_ = PlaybackSnapshot{};  // 全部清零回 Idle（新 SetURI 或超时，R5）
   stop_at_ = 0;
   pending_.clear();
-  mpv_->set_pause(true);
+  backend_->set_pause(true);
   publish_media();
   publish_state(why);
   FR_LOG_INFO("[DMR] [req#-] 会话清零（{}）", why);
@@ -561,65 +468,38 @@ void PlayerController::handle_set_uri(const DmrCommand& c, double now) {
   bus_.publish_cast({c.uri, false});
   apply_state(TransportState::Transitioning, "set-uri", c.req_id);
   transition_at_ = now;
-  // ★d285 起播取证台：FR_LIVE_FORMAT=mpegts 时，把**回环 URI**（tcp://127.0.0.1:）也按
-  //   「回流实时流」加载 —— 于是 `ts_feed.py 喂切片 + 生产 player（libmpv render+GL）`
-  //   能在**无手机**条件下复现并度量 AirPlay 的起播门（A 段）。
-  //   动机：离线裸 libmpv（vo=null）已实测复现不出起播空档（A=0.01s vs 真机 1.6~7.6s），
-  //   而每个假设都消耗一次真机投屏太贵。★只认回环前缀 ⇒ DLNA 的 http:// 直链零影响；
-  //   默认不设 = 行为与今天完全一致。纯诊断通道。
+  // d548：直播会话（AirPlay 镜像/音频）由 cast 侧以 "airplay://live" + hint="live"
+  //   投递 —— 播放侧建 appsrc 管线，不再有回环 URI / demuxer 提示 / 探测门。
   std::string live_fmt = c.load_format;
-  if (live_fmt.empty() && c.uri.rfind(cast::kLoopbackUriPrefix, 0) == 0) {
-    if (const char* lf = std::getenv("FR_LIVE_FORMAT"); lf != nullptr && *lf != '\0') {
-      live_fmt = lf;
-      FR_LOG_WARN("[MPV] FR_LIVE_FORMAT={} → 回环 URI 按实时流加载（取证台）", live_fmt);
-    }
-  }
-  // ★d425：画面填充模式会话初值（FIT_MODE_PLAN §二/§三.5）。必须在 load_uri 之前
-  //   下发 —— load_uri 从桥层成员重申 panscan/keepaspect（跨 loadfile 持久属性，
-  //   防上会话残留），set_panscan/set_keep_aspect 会同步成员，重申即取到本值。
-  //   Auto 先按 contain 起步：镜像流由 tick 在首个轮询周期内按比例重判（横屏镜像
-  //   通常立即跳 cover，d281 同款）；非镜像会话（DLNA 直链/HLS 直载）tick 不轮询，
-  //   恒 contain —— 电影 2.39:1 不被默认裁切。
+  if (live_fmt.empty() && c.uri.rfind(cast::kLiveUriPrefix, 0) == 0) live_fmt = "live";
+  // ★d425：画面填充模式会话初值。GStreamer 时代不再向后端下发属性 ——
+  //   几何由合成器按 geo_ 计算（fit_math），只需把模式写进本会话的几何真值。
   switch ((FitMode)fit_mode_) {
-    case FitMode::Cover:
-      mpv_->set_keep_aspect(true);
-      mpv_->set_panscan(1.0);
-      break;
-    case FitMode::Stretch:
-      mpv_->set_keep_aspect(false);
-      mpv_->set_panscan(0.0);
-      break;
+    case FitMode::Cover: geo_.fit_mode = (int)FitMode::Cover; break;
+    case FitMode::Stretch: geo_.fit_mode = (int)FitMode::Stretch; break;
     case FitMode::Contain:
     case FitMode::Auto:
-    default:
-      mpv_->set_keep_aspect(true);
-      mpv_->set_panscan(0.0);
-      break;
+    default: geo_.fit_mode = (int)FitMode::Contain; break;
   }
-  // ★d432：上一次 AirPlay 会话挂起的解码档，在本会话 loadfile **之前**落属性。
-  //   此处不重载（新会话本来就要 loadfile，属性随新解码器初始化生效）。
+  // ★d432：上一次 AirPlay 会话挂起的解码档，在本会话 loadfile **之前**生效。
   {
     const int pm = pending_hwdec_mode_.exchange(-1, std::memory_order_acq_rel);
     if (pm >= 0) {
       const int prev = active_hwdec_mode_.exchange(pm, std::memory_order_acq_rel);
       if (pm != prev) {
-        mpv_->apply_hwdec_mode(pm);
+        backend_->set_hwdec_mode(pm);
         hwdec_applied_notice_.store(pm, std::memory_order_release);
         FR_LOG_INFO("[DMR] [req#{}] 应用挂起解码方式 {}（随本次 loadfile 生效）", c.req_id,
                     hwdec_mode_name(pm));
       }
     }
   }
-  mpv_->load_uri(c.uri, -1.0, live_fmt);
+  backend_->load_uri(c.uri, -1.0, live_fmt);
   live_format_ = live_fmt;  // ★d312：暂存回环加载格式，暂停恢复跳前沿时复用
-  // ★d322：新会话恢复**用户倍速**（d169 档位）——AirPlay 追赶控制器可能把 mpv
-  //   speed 改写在 1.0~1.5 之间，切换到 DLNA（或新会话）时必须还原，否则点播
-  //   会以追赶倍速播放。DLNA 会话恢复 d169 用户档位；AirPlay 会话从 1.0 由
-  //   控制器接管（控制器仅在回环 Playing 期驱动，此处归零其状态基准）。
-  mpv_->set_speed(snap_.speed);
-  catchup_speed_ = 1.0;
+  // 新会话恢复**用户倍速**（d169 档位）。直播管线不走倍速（§5.5：追赶由时基解决）。
+  backend_->set_speed(snap_.speed);
   // ★d279 端到端延迟探针锚点：load_format 非空 = AirPlay 回流（DLNA 点播不设，
-  //   与 mpv_bridge.cpp 的 P1 低延迟选项门控同一判据）。用 mono_now() 取值，
+  //   与 backend_bridge.cpp 的 P1 低延迟选项门控同一判据）。用 mono_now() 取值，
   //   与 on_property 里的采样点**同一时钟**，不依赖 tick 参数来源。
   if (!live_fmt.empty()) {
     live_start_wall_ = mono_now();
@@ -635,9 +515,9 @@ void PlayerController::handle_set_uri(const DmrCommand& c, double now) {
   //   FitMode::Auto 下走「按比例自适应」（判据见 tick）：这类流的形状 = **手机屏幕形状**，
   //   源内还可能自带播放器烧录的黑边，不能只死办 contain。DLNA 直链与 AirPlay 的 HLS
   //   直载（location 直给 mpv）在 Auto 下恒 contain —— 电影 2.39:1 被 cover 会裁掉约
-  //   三成画面；用户可经右键「画面填充」显式选铺满/拉伸。前缀常量与 mpv_bridge
+  //   三成画面；用户可经右键「画面填充」显式选铺满/拉伸。前缀常量与 backend_bridge
   //   （回流 URI 不进 last_uri_）同源，见 cast_contract.h。
-  fit_auto_ = base.rfind(cast::kLoopbackUriPrefix, 0) == 0;
+  fit_auto_ = base.rfind(cast::kLiveUriPrefix, 0) == 0;
   if (fit_mode_ == (int)FitMode::Auto) {
     fit_applied_ = -1.0;   // 本会话尚未判定 → 下一轮 tick 首次取样
     fit_probe_next_ = 0.0;
@@ -673,24 +553,24 @@ void PlayerController::handle_play(const DmrCommand& c, double now) {
     //   旧画面播起：暂停期内容已流逝，用户实测延迟可达分钟级（「手机上几分钟前播过
     //   的画面，投屏上几分钟后才显示」）。DLNA URL 播放流保持原地继续（点播语义，
     //   用户明确要求区分两者）。跳转走 TRANSITIONING，file-loaded(auto-play) 自动续播。
-    if (snap_.uri.rfind(cast::kLoopbackUriPrefix, 0) == 0) {
-      mpv_->load_uri(snap_.uri, -1.0, live_format_);
+    if (snap_.uri.rfind(cast::kLiveUriPrefix, 0) == 0) {
+      backend_->load_uri(snap_.uri, -1.0, live_format_);
       apply_state(S::Transitioning, "play-live-edge", c.req_id);
       transition_at_ = now;
     } else {
-      mpv_->set_pause(false);
+      backend_->set_pause(false);
       apply_state(S::Playing, "play", c.req_id);
     }
   } else if (snap_.state == S::Playing) {
-    mpv_->set_pause(false);  // 幂等
+    backend_->set_pause(false);  // 幂等
   } else if (snap_.state == S::Stopped && snap_.has_session) {
     // R5 保持期内 Play：重推当前 URI 继续（部分 App 行为）
     // ★d312：直播回流同样跳直播前沿（旧位置对直播无意义——seekable=no、内容已流逝，
     //   按冻结 position 重推 = 从过去起播）；DLNA 点播仍按 snap_.position 续播。
-    if (snap_.uri.rfind(cast::kLoopbackUriPrefix, 0) == 0) {
-      mpv_->load_uri(snap_.uri, -1.0, live_format_);
+    if (snap_.uri.rfind(cast::kLiveUriPrefix, 0) == 0) {
+      backend_->load_uri(snap_.uri, -1.0, live_format_);
     } else {
-      mpv_->load_uri(snap_.uri, snap_.position);
+      backend_->load_uri(snap_.uri, snap_.position);
     }
     apply_state(S::Transitioning, "play-after-stop", c.req_id);
     transition_at_ = now;
@@ -715,7 +595,7 @@ void PlayerController::handle_pause(const DmrCommand& c, double now) {
     return;
   }
   if (snap_.state == S::Playing) {
-    mpv_->set_pause(true);
+    backend_->set_pause(true);
     apply_state(S::PausedPlayback, "pause", c.req_id);
   } else if (snap_.state == S::PausedPlayback) {
     // 幂等
@@ -736,7 +616,7 @@ void PlayerController::handle_stop(const DmrCommand& c, double now) {
     FR_LOG_DEBUG("[DMR] [req#{}] Stop 在 Idle，幂等", c.req_id);
     return;
   }
-  mpv_->set_pause(true);
+  backend_->set_pause(true);
   apply_state(TransportState::Stopped, "stop", c.req_id);
   enter_stopped("stop", c.req_id);
   (void)now;
@@ -760,7 +640,7 @@ void PlayerController::handle_seek(const DmrCommand& c, double now) {
   if (target < 0) target = 0;
   if (snap_.state == S::Stopped && snap_.has_session && !snap_.uri.empty()) {
     // R5 保持期内 Seek（EOF/Stop 后快照固化，mpv 已无文件）：按 handle_play 的
-    // play-after-stop 同语义重载 URI 定位到目标。直接 seek_abs 会打在空 mpv 上
+    // play-after-stop 同语义重载 URI 定位到目标。直接 seek_abs 会打在空后端上
     // 回 MPV_ERROR_COMMAND(-12)（实测：86.92s 短片播完后连按方向键 → -12 风暴）。
     if (dur > 0 && target >= dur) {
       FR_LOG_WARN("[DMR] [req#{}] 保持期内 Seek 目标已达片尾 {}，忽略", c.req_id,
@@ -769,7 +649,7 @@ void PlayerController::handle_seek(const DmrCommand& c, double now) {
     }
     FR_LOG_INFO("[DMR] [req#{}] 保持期内 Seek：重载 URI 定位 pos={}", c.req_id,
                 format_hms_seconds(target));
-    mpv_->load_uri(snap_.uri, target);
+    backend_->load_uri(snap_.uri, target);
     apply_state(S::Transitioning, "seek-after-stop", c.req_id);
     transition_at_ = now;
     return;
@@ -782,7 +662,7 @@ void PlayerController::handle_seek(const DmrCommand& c, double now) {
   seek_pending_ = target;
   seek_t0_ = now;  // ★d505：Seek 遥测锚点（seeking=false 打定位耗时，首个 time-pos 打恢复耗时）
   (void)now;
-  mpv_->seek_abs(target);
+  backend_->seek_abs(target);
   // R3：位置以 seeking=false 确认为准（见 on_property），发起时不刷新缓存
 }
 
@@ -791,7 +671,7 @@ void PlayerController::handle_volume(const DmrCommand& c, double now) {
   if (v < 0) v = 0;
   if (v > 100) v = 100;
   snap_.volume = v;
-  mpv_->set_volume(v);
+  backend_->set_volume(v);
   publish_volume();
   (void)now;
   FR_LOG_INFO("[DMR] [req#{}] SetVolume {} ({}dB)", c.req_id, v, -6000 + 60 * v / 100);
@@ -799,7 +679,7 @@ void PlayerController::handle_volume(const DmrCommand& c, double now) {
 
 void PlayerController::handle_mute(const DmrCommand& c, double now) {
   snap_.muted = c.mute;
-  mpv_->set_mute(c.mute);
+  backend_->set_mute(c.mute);
   publish_volume();
   (void)now;
   FR_LOG_INFO("[DMR] [req#{}] SetMute {}", c.req_id, c.mute ? "1" : "0");
@@ -809,18 +689,18 @@ void PlayerController::handle_speed(const DmrCommand& c, double now) {
   // ★d322：AirPlay 会话的用户倍速由追赶控制器接管（UI 按钮已禁用，此处兜底
   //   DLNA 控制器命令等路径）。DLNA 会话不受影响。
   if (snap_.source == CastSource::AirPlay &&
-      snap_.uri.rfind(cast::kLoopbackUriPrefix, 0) == 0) {
+      snap_.uri.rfind(cast::kLiveUriPrefix, 0) == 0) {
     FR_LOG_INFO("[DMR] [req#{}] SetSpeed {:.2f}x 忽略（AirPlay 倍速由追赶控制器接管）",
                 c.req_id, c.speed);
     return;
   }
-  // d169：本地倍速（控制栏选择）。夹到 [0.25, 4.0]；倍速是 mpv 全局属性，
+  // d169：本地倍速（控制栏选择）。夹到 [0.25, 4.0]；倍速是全局属性（时间线速率），
   // 跨 loadfile / 后端重载保持，无需在文件加载后重设。
   double s = c.speed;
   if (s < 0.25) s = 0.25;
   if (s > 4.0) s = 4.0;
   snap_.speed = s;
-  mpv_->set_speed(s);
+  backend_->set_speed(s);
   publish_speed();
   (void)now;
   FR_LOG_INFO("[DMR] [req#{}] SetSpeed {:.2f}x", c.req_id, s);
@@ -834,8 +714,8 @@ void PlayerController::handle_preset(const DmrCommand& c, double now) {
   if (c.preset == "FactoryDefaults" || c.preset == "FactoryDefault") {
     snap_.volume = 100;
     snap_.muted = false;
-    mpv_->set_volume(100);
-    mpv_->set_mute(false);
+    backend_->set_volume(100);
+    backend_->set_mute(false);
     publish_volume();
     FR_LOG_INFO("[DMR] [req#{}] SelectPreset {} → 音量回默认并解除静音", c.req_id, c.preset);
   } else {
@@ -844,7 +724,7 @@ void PlayerController::handle_preset(const DmrCommand& c, double now) {
   (void)now;
 }
 
-// ---------------- mpv 事件 ----------------
+// ---------------- 后端事件 ----------------
 
 void PlayerController::run_pending_after_load() {
   while (!pending_.empty()) {
@@ -856,16 +736,16 @@ void PlayerController::run_pending_after_load() {
   }
 }
 
-void PlayerController::on_file_loaded(double now) {
+void PlayerController::on_media_ready(double now) {
   // ★d283 判决 A 段：mpv 从 loadfile 到 file-loaded 花了多久（回环流才有值）。
   if (live_start_wall_ > 0.0 && live_loaded_wall_ < 0.0) {
     live_loaded_wall_ = mono_now();
-    FR_LOG_INFO("[MPV] 起播取证 A 段: loadfile→file-loaded={:.3f}s（demuxer 就绪）",
+    FR_LOG_INFO("[GST] 起播取证 A 段: loadfile→file-loaded={:.3f}s（demuxer 就绪）",
                 live_loaded_wall_ - live_start_wall_);
   }
   // R6：isLive 判定 —— seekable=no 或 duration<=0
-  double dur = mpv_->get_duration();
-  bool seekable = mpv_->get_seekable();
+  double dur = backend_->duration();
+  bool seekable = backend_->seekable();
   snap_.is_live = (!seekable || dur <= 0);
   snap_.seekable = seekable;
   snap_.duration = snap_.is_live ? 0.0 : dur;  // R6：TrackDuration 恒 0
@@ -890,30 +770,30 @@ void PlayerController::on_file_loaded(double now) {
   }
   // ★d301 修「只显示第一帧然后卡死」：开播时把 **mpv 实际状态与状态机对齐**。
   //   病灶（本条是真机首现，v0.1.0 起就存在）：`loadfile` **不重置 mpv 的 pause 属性**
-  //   （mpv_bridge.cpp:458 的注释已写明这一点），而 `stop()` / `clear_session()` 会
+  //   （backend_bridge.cpp:458 的注释已写明这一点），而 `stop()` / `clear_session()` 会
   //   `set_pause(true)`（保持最后画面，见 R5）。⇒ **同一进程内第二次投屏**时，
   //   新会话带着上一会话遗留的 `pause=true` 开播：状态机已是 PLAYING、mpv 却仍暂停
   //   ⇒ 不读回环 ⇒ 只显示首帧后卡死 + 数据面 `mux消费+0 / TS输出+0包 / 队列丢v/a` 暴涨。
   //   触发条件：**App 复用会话**（先发 Stop 再 SetURI）。此前用 iPhone17,1 每次都是
   //   全新会话，故从未踩到；换 iPhone15,4 后 App 复用了会话，立刻暴露。
   //   ⇒ 判据：`next == Playing` 时必须显式解除暂停。
-  if (next == TransportState::Playing) mpv_->set_pause(false);
+  if (next == TransportState::Playing) backend_->set_pause(false);
   apply_state(next, auto_play ? "file-loaded(auto-play)" : "file-loaded", -1);
   publish_media();
   FR_LOG_INFO("[DMR] [req#-] file-loaded：isLive={} dur={} title=\"{}\"", snap_.is_live, dur,
               snap_.title);
   // d273：file-loaded 即抓一次轨/编码快照——回流裸流「加载成功但没建出视频轨」
   //（TS 里视频 PES 缺失/坏）在这条日志一眼可辨。
-  FR_LOG_INFO("[DMR] mpv 轨信息: {}", mpv_->diag_snapshot());
+  FR_LOG_INFO("[DMR] GStreamer 轨信息: {}", backend_->diag_snapshot());
   run_pending_after_load();
   (void)now;
 }
 
-void PlayerController::on_end_file(int reason, double now) {
+void PlayerController::on_end(int reason, double now) {
   if (snap_.state == TransportState::Stopped && !snap_.has_session) return;
-  if (reason == MPV_END_FILE_REASON_STOP || reason == MPV_END_FILE_REASON_QUIT) return;
+  if (reason == 2) return;  // 显式 stop（后端 Stop 后仍会回一条 Ended）
 
-  if (reason == MPV_END_FILE_REASON_ERROR) {
+  if (reason == 1) {
     // R6：直播断流 → 指数退避重连
     if (snap_.is_live && reconnect_left_ > 0) {
       reconnect_left_--;
@@ -926,8 +806,8 @@ void PlayerController::on_end_file(int reason, double now) {
       reconnect_at_ = now + last_reconnect_delay_;
       return;
     }
-    FR_LOG_ERROR("[DMR] [req#-] mpv error → STOPPED（不再重连）");
-    enter_stopped("mpv-error", -1);
+    FR_LOG_ERROR("[DMR] [req#-] 播放错误 → STOPPED（不再重连）");
+    enter_stopped("backend-error", -1);
     return;
   }
 
@@ -946,7 +826,7 @@ void PlayerController::on_end_file(int reason, double now) {
     apply_state(TransportState::Transitioning, "eof-next", -1);
     transition_at_ = now;
     publish_media();
-    mpv_->load_uri(next_uri);
+    backend_->load_uri(next_uri);
     FR_LOG_INFO("[DMR] [req#-] EOF → 连播 {}", uri_without_fragment(next_uri));
     return;
   }
@@ -957,114 +837,60 @@ void PlayerController::on_end_file(int reason, double now) {
   pending_stop_ = true;
 }
 
-void PlayerController::on_property(const MpvEvent& e, double now) {
-  if (e.prop_name == "time-pos") {
-    // ★d283 判决 B 段：首个有效 time-pos = mpv 真正开始推进播放位置的时刻。
-    //   与 A 段（file-loaded）之差 = 主线程 auto-play 冲队/开播握手耗时。
-    if (live_start_wall_ > 0.0 && live_firstpos_wall_ < 0.0 && e.num >= 0.0) {
-      live_firstpos_wall_ = mono_now();
-      FR_LOG_INFO("[MPV] 起播取证 B 段: file-loaded→首个 time-pos={:.3f}s，"
-                  "loadfile→time-pos 合计={:.3f}s（旧探针量到的就是这个合计）",
-                  live_firstpos_wall_ - (live_loaded_wall_ > 0.0 ? live_loaded_wall_ : live_start_wall_),
-                  live_firstpos_wall_ - live_start_wall_);
-    }
-    // R3：seek 期间不刷位置缓存（等 seeking=false 确认），否则进度条来回弹
-    if (seek_pending_ >= 0) return;
-    // ★d505：seek 发起后的首个 time-pos = 位置恢复推进（画面恢复的近似上界）
-    if (seek_t0_ > 0.0) {
-      FR_LOG_INFO("[MPV] Seek 恢复推进：发起→位置推进共 {:.0f}ms（含定位段）",
-                  (mono_now() - seek_t0_) * 1000.0);
-      seek_t0_ = -1.0;
-    }
-    snap_.position = e.num;
-    publish_position(false);
-  } else if (e.prop_name == "seeking") {
-    if (seek_pending_ >= 0 && e.flag == 0) {
-      // R3：seeking=false = seek 确认完成，刷新位置并立即发布
-      snap_.position = seek_pending_;
-      // ★d505：demuxer 定位耗时（网络流关键帧对齐后此段应显著短于 exact 时代）
-      if (seek_t0_ > 0.0)
-        FR_LOG_INFO("[MPV] Seek 定位耗时 {:.0f}ms（目标 {}）", (mono_now() - seek_t0_) * 1000.0,
-                    format_hms_seconds(seek_pending_));
-      FR_LOG_INFO("[DMR] [req#-] Seek 完成确认 pos={}", format_hms_seconds(seek_pending_));
-      seek_pending_ = -1;
-      publish_position(true);
-    }
-  } else if (e.prop_name == "duration") {
-    if (!snap_.is_live) snap_.duration = e.num;
-    publish_media();
-  } else if (e.prop_name == "pause") {
-    using S = TransportState;
-    if (e.flag && snap_.state == S::Playing) apply_state(S::PausedPlayback, "pause-prop", -1);
-    else if (!e.flag && snap_.state == S::PausedPlayback)
-      apply_state(S::Playing, "resume-prop", -1);
-  } else if (e.prop_name == "volume") {
-    int v = (int)std::lround(e.num);
-    if (v >= 0 && v <= 100 && v != snap_.volume) {
-      snap_.volume = v;
-      publish_volume();
-    }
-  } else if (e.prop_name == "mute") {
-    bool m = e.flag != 0;
-    if (m != snap_.muted) {
-      snap_.muted = m;
-      publish_volume();
-    }
-  } else if (e.prop_name == "seekable") {
-    snap_.seekable = e.flag != 0;
-    if (snap_.is_live) snap_.duration = 0;  // R6
-  }
+// 位置/时长不再靠后端推属性事件：GStreamer 侧统一由 tick 查询（见 tick 末尾）。
+// 保留入口是为了事件枚举完整，未来接 QoS/丢帧事件时可在这里扩展。
+void PlayerController::on_property(const BackendEvent& e, double now) {
+  (void)e;
   (void)now;
 }
 
-void PlayerController::on_mpv_event(const MpvEvent& e, double now) {
+void PlayerController::on_backend_event(const BackendEvent& e, double now) {
   now_ = now;
   switch (e.kind) {
-    case MpvEvent::Kind::FileLoaded: on_file_loaded(now); break;
-    case MpvEvent::Kind::EndFile: on_end_file(e.reason, now); break;
-    case MpvEvent::Kind::PropertyChanged: on_property(e, now); break;
+    case BackendEvent::Kind::MediaReady: on_media_ready(now); break;
+    case BackendEvent::Kind::Ended: on_end(e.end_reason, now); break;
+    case BackendEvent::Kind::Error: on_end(1, now); break;
+    case BackendEvent::Kind::PropertyChanged: on_property(e, now); break;
+    case BackendEvent::Kind::Spectrum: {
+      // d610：只保存最新一帧（30Hz，渲染侧取最新即可，不排队）
+      std::lock_guard<std::mutex> lk(spec_mu_);
+      spec_ = e.spec;
+      break;
+    }
     default: break;
   }
 }
 
+// d610：渲染线程读取最新可视化特征（拷贝一份，持锁极短）
+AudioSpectrum PlayerController::audio_spectrum() const {
+  std::lock_guard<std::mutex> lk(spec_mu_);
+  return spec_;
+}
+
 // ---------------- 发布 ----------------
 
-void PlayerController::publish_state(const char* why) {
+void PlayerController::publish_player(PlayerEvent::Kind kind) {
   PlayerEvent e;
-  e.kind = PlayerEvent::Kind::StateChanged;
+  e.kind = kind;
   e.snap = snap_;
   bus_.publish_player(std::move(e));
+}
+
+void PlayerController::publish_state(const char* why) {
+  publish_player(PlayerEvent::Kind::StateChanged);
   (void)why;
 }
 
 void PlayerController::publish_position(bool force) {
   if (!force && last_pos_pub_ > 0 && now_ - last_pos_pub_ < 1.0) return;
   last_pos_pub_ = now_;
-  PlayerEvent e;
-  e.kind = PlayerEvent::Kind::Position;
-  e.snap = snap_;
-  bus_.publish_player(std::move(e));
+  publish_player(PlayerEvent::Kind::Position);
 }
 
-void PlayerController::publish_media() {
-  PlayerEvent e;
-  e.kind = PlayerEvent::Kind::MediaInfo;
-  e.snap = snap_;
-  bus_.publish_player(std::move(e));
-}
+void PlayerController::publish_media() { publish_player(PlayerEvent::Kind::MediaInfo); }
 
-void PlayerController::publish_volume() {
-  PlayerEvent e;
-  e.kind = PlayerEvent::Kind::Volume;
-  e.snap = snap_;
-  bus_.publish_player(std::move(e));
-}
+void PlayerController::publish_volume() { publish_player(PlayerEvent::Kind::Volume); }
 
-void PlayerController::publish_speed() {
-  PlayerEvent e;
-  e.kind = PlayerEvent::Kind::Speed;
-  e.snap = snap_;
-  bus_.publish_player(std::move(e));
-}
+void PlayerController::publish_speed() { publish_player(PlayerEvent::Kind::Speed); }
 
 }  // namespace fr

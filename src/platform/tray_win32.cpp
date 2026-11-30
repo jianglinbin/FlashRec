@@ -53,15 +53,16 @@ HICON icon_from_png(const char* path) {
   stbi_uc* rgba = stbi_load(path, &w, &h, &comp, 4);
   if (!rgba) return nullptr;
   const int pixels = w * h;
-  auto* bgra = (DWORD*)rgba;
+  // d569：原实现把 stbi 缓冲当 DWORD* 读写（严格别名 UB）再绕回字节取值；
+  // 这里直接按字节就地转 BGRA（DIB 内存序 = B,G,R,A），语义不变且无别名问题。
   for (int i = 0; i < pixels; ++i) {
-    const unsigned char a = (unsigned char)(bgra[i] >> 24);
-    const unsigned char r = (unsigned char)(rgba[i * 4 + 0]);
-    const unsigned char g = (unsigned char)(rgba[i * 4 + 1]);
-    const unsigned char b = (unsigned char)(rgba[i * 4 + 2]);
-    // premultiply（AlphaBlend/图标合成要求）
-    bgra[i] = ((DWORD)(b * a / 255) << 16) | ((DWORD)(g * a / 255) << 8) |
-              ((DWORD)(r * a / 255)) | ((DWORD)a << 24);
+    unsigned char* px = rgba + i * 4;
+    const unsigned a = px[3];
+    const unsigned r = px[0], g = px[1], b = px[2];
+    px[0] = (unsigned char)(b * a / 255);
+    px[1] = (unsigned char)(g * a / 255);
+    px[2] = (unsigned char)(r * a / 255);
+    px[3] = (unsigned char)a;
   }
   BITMAPV5HEADER bi{};
   bi.bV5Size = sizeof(bi);
@@ -93,6 +94,13 @@ HICON icon_from_png(const char* path) {
   DeleteObject(color);
   DeleteObject(mask);
   return icon;
+}
+
+// d569：szTip 写入唯一化（create / set_tooltip 原各抄一份，且 create 少了终止符）。
+void set_tip(const char* tooltip) {
+  const std::wstring tip = utf8_to_wide(tooltip);
+  wcsncpy(g_nid.szTip, tip.c_str(), 127);
+  g_nid.szTip[127] = L'\0';
 }
 
 bool add_icon() {
@@ -177,8 +185,7 @@ bool create(GLFWwindow* win, const char* tooltip, const char* icon_png,
 
   ZeroMemory(&g_nid, sizeof(g_nid));
   g_nid.cbSize = sizeof(g_nid);
-  const std::wstring tip = utf8_to_wide(tooltip);
-  wcsncpy(g_nid.szTip, tip.c_str(), 127);
+  set_tip(tooltip);
   g_taskbar_created = RegisterWindowMessageW(L"TaskbarCreated");
 
   if (!add_icon()) {
@@ -215,9 +222,7 @@ void set_tooltip(const char* tooltip) {
   // v0.6.2 d362：语言热切换 —— NIM_MODIFY 只改 szTip（须带 NIF_TIP 位）。
   if (!g_hwnd || !tooltip) return;
   g_nid.uFlags |= NIF_TIP;
-  const std::wstring tip = utf8_to_wide(tooltip);
-  wcsncpy(g_nid.szTip, tip.c_str(), 127);
-  g_nid.szTip[127] = L'\0';
+  set_tip(tooltip);
   Shell_NotifyIconW(NIM_MODIFY, &g_nid);
 }
 

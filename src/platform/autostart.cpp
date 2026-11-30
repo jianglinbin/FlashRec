@@ -1,6 +1,7 @@
 // 开机启动实现（AGENTS.md 规则 5：平台宏只出现在 src/platform/）。
 // 只做系统配置读写，不碰 UI / 日志 —— 成败由调用方（main 托盘动作）决定提示。
 #include "platform/autostart.h"
+#include "platform/file_io.h"
 
 #ifdef _WIN32
 
@@ -142,11 +143,6 @@ std::string exec_quote(const std::string& path) {
   return out;
 }
 
-std::string read_all(const std::string& path) {
-  std::ifstream in(path, std::ios::binary);
-  return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
-}
-
 bool write_all(const std::string& path, const std::string& content) {
   std::ofstream out(path, std::ios::binary | std::ios::trunc);
   out.write(content.data(), static_cast<std::streamsize>(content.size()));
@@ -164,7 +160,7 @@ bool line_is(const std::string& text, const std::string& line) {
 bool enabled() {
   const std::string path = desktop_file();
   if (path.empty()) return false;  // HOME/XDG 均缺失
-  const std::string text = read_all(path);
+  const std::string text = platform::read_text_file_or_empty(path);
   if (text.empty()) return false;
   if (line_is(text, "Hidden=true") || line_is(text, "X-GNOME-Autostart-enabled=false"))
     return false;

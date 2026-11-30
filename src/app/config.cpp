@@ -6,7 +6,9 @@
 #include <fstream>
 #include <map>
 #include <sstream>
+#include <utility>
 
+#include "platform/file_io.h"
 #include "app/log.h"
 
 namespace fr {
@@ -63,9 +65,16 @@ class MiniJson {
 
   bool parse() {
     i_ = 0;
+    // 容错 UTF-8 BOM（用户手工编辑 config.json 常见）；BOM 不算空白。
+    if (s_.size() >= 3 && static_cast<unsigned char>(s_[0]) == 0xEF &&
+        static_cast<unsigned char>(s_[1]) == 0xBB &&
+        static_cast<unsigned char>(s_[2]) == 0xBF)
+      i_ = 3;
     ws();
+    if (peek() != '{') return false;  // 根必须是对象（Config::load 按失败回全默认）
     object("");
-    return true;
+    ws();
+    return i_ >= s_.size();
   }
 
   std::map<std::string, std::string> kv;       // "dlna.port" -> 值（字符串形式）
@@ -159,9 +168,9 @@ class MiniJson {
         if (path == "dlna.protocol_info")
           parse_protocol_info();
         else if (path == "ui.window.monitors")
-          parse_monitors();
+          parse_obj_array(monitors);
         else if (path == "update.proxies")
-          parse_proxies();
+          parse_obj_array(proxies);
         else
           skip_value();
       } else {
@@ -187,8 +196,9 @@ class MiniJson {
       break;
     }
   }
-  // d146 R4：ui.window.monitors[] —— 对象数组逐字段收集（未知字段跳过，坏结构容错）
-  void parse_monitors() {
+  // d146 R4 / v0.6.4：ui.window.monitors[] 与 update.proxies[] —— 同构对象数组。
+  // 逐字段收集（未知字段跳过，坏结构容错）；两处只有落点不同（d562 合并为一份）。
+  void parse_obj_array(std::vector<MonRaw>& out) {
     if (!eat('[')) return;
     if (eat(']')) return;
     for (;;) {
@@ -205,34 +215,7 @@ class MiniJson {
             break;
           }
         }
-        if (!m.f.empty()) monitors.push_back(std::move(m));
-      } else {
-        scalar();
-      }
-      if (eat(',')) { ws(); if (peek() == ']') break; continue; }
-      eat(']');
-      break;
-    }
-  }
-  // v0.6.4：update.proxies[] —— 与 monitors 同构的对象数组；未知字段跳过
-  void parse_proxies() {
-    if (!eat('[')) return;
-    if (eat(']')) return;
-    for (;;) {
-      if (peek() == '{') {
-        MonRaw m;
-        if (!eat('{')) break;
-        if (!eat('}')) {
-          for (;;) {
-            std::string key = str();
-            if (!eat(':')) break;
-            if (!key.empty()) m.f[key] = scalar();
-            if (eat(',')) { ws(); if (peek() == '}') break; continue; }
-            eat('}');
-            break;
-          }
-        }
-        if (!m.f.empty()) proxies.push_back(std::move(m));
+        if (!m.f.empty()) out.push_back(std::move(m));
       } else {
         scalar();
       }
@@ -275,37 +258,46 @@ bool is_secure_url(const std::string& u) {
   return is_loopback_http(u);
 }
 
+// —— 取值唯一入口（d569 收敛：原先 load() 的 get/fs 与 fi/get_int/get_ll 各写一遍）——
+const std::string* find_kv(const std::map<std::string, std::string>& m, const char* k) {
+  const auto it = m.find(k);
+  return it == m.end() ? nullptr : &it->second;
+}
+
+int to_int(const std::string* v, int dft) {
+  if (v == nullptr || v->empty()) return dft;
+  int out = dft;
+  const auto [p, ec] = std::from_chars(v->data(), v->data() + v->size(), out);
+  return ec == std::errc() ? out : dft;
+}
+
+long long to_ll(const std::string* v, long long dft) {
+  if (v == nullptr || v->empty()) return dft;
+  long long out = dft;
+  const auto [p, ec] = std::from_chars(v->data(), v->data() + v->size(), out);
+  return ec == std::errc() ? out : dft;
+}
+
 }  // namespace
 
 Config Config::load(const std::string& path) {
   Config cfg;
-  std::ifstream f(path, std::ios::binary);
-  if (!f) {
+  std::string text;
+  if (!platform::read_text_file(path, &text)) {
     FR_LOG_INFO("[APP] 配置不存在，用默认值：{}", path);
     return cfg;
   }
-  std::ostringstream ss;
-  ss << f.rdbuf();
-  MiniJson j(ss.str());
+  MiniJson j(std::move(text));
   if (!j.parse()) {
     FR_LOG_WARN("[APP] 配置解析失败，全部回默认：{}", path);
     return cfg;
   }
-  auto get = [&](const char* k) -> const std::string* {
-    auto it = j.kv.find(k);
-    return it == j.kv.end() ? nullptr : &it->second;
-  };
+  auto get = [&](const char* k) { return find_kv(j.kv, k); };
   auto get_bool = [&](const char* k, bool dft) {
     auto* v = get(k);
     return v ? (*v == "true" || *v == "1") : dft;
   };
-  auto get_int = [&](const char* k, int dft) {
-    auto* v = get(k);
-    if (!v || v->empty()) return dft;
-    int out = dft;
-    auto [p, ec] = std::from_chars(v->data(), v->data() + v->size(), out);
-    return ec == std::errc() ? out : dft;
-  };
+  auto get_int = [&](const char* k, int dft) { return to_int(get(k), dft); };
   auto get_double = [&](const char* k, double dft) {
     auto* v = get(k);
     if (!v || v->empty()) return dft;
@@ -317,13 +309,7 @@ Config Config::load(const std::string& path) {
       return dft;  // 坏值回默认，绝不让配置文件把程序搞挂
     }
   };
-  auto get_ll = [&](const char* k, long long dft) {
-    auto* v = get(k);
-    if (!v || v->empty()) return dft;
-    long long out = dft;
-    auto [p, ec] = std::from_chars(v->data(), v->data() + v->size(), out);
-    return ec == std::errc() ? out : dft;
-  };
+  auto get_ll = [&](const char* k, long long dft) { return to_ll(get(k), dft); };
   if (auto* lv = get("log.level"); lv && !lv->empty()) cfg.log_level = *lv;
   cfg.log_trace_http_body = get_bool("log.trace_http_body", cfg.log_trace_http_body);
   cfg.log_http_entry = get_bool("log.http_entry", cfg.log_http_entry);
@@ -348,26 +334,13 @@ Config Config::load(const std::string& path) {
   if (auto* pv = get("ui.window.prefer"); pv && !pv->empty()) cfg.ui_window_prefer = *pv;
   for (const auto& raw : j.monitors) {
     MonitorMemory m;
-    auto fs = [&](const char* k) -> const std::string* {
-      auto it = raw.f.find(k);
-      return it == raw.f.end() ? nullptr : &it->second;
-    };
-    auto fi = [&](const char* k, int dft) {
-      auto* v = fs(k);
-      if (!v || v->empty()) return dft;
-      int out = dft;
-      auto [p, ec] = std::from_chars(v->data(), v->data() + v->size(), out);
-      return ec == std::errc() ? out : dft;
-    };
+    auto fs = [&](const char* k) { return find_kv(raw.f, k); };
+    auto fi = [&](const char* k, int dft) { return to_int(fs(k), dft); };
     if (auto* v = fs("fp")) m.fp = *v;
     m.x = fi("x", 0); m.y = fi("y", 0); m.w = fi("w", 0); m.h = fi("h", 0);
     m.maximized = fs("maximized") && *fs("maximized") == "true";
     m.fullscreen = fs("fullscreen") && *fs("fullscreen") == "true";
-    if (auto* v = fs("last_used")) {
-      long long out = 0;
-      auto [p, ec] = std::from_chars(v->data(), v->data() + v->size(), out);
-      if (ec == std::errc()) m.last_used = out;
-    }
+    if (auto* v = fs("last_used")) m.last_used = to_ll(v, 0);
     if (!m.fp.empty() && cfg.ui_window_monitors.size() < 16)
       cfg.ui_window_monitors.push_back(std::move(m));
   }
@@ -384,6 +357,20 @@ Config Config::load(const std::string& path) {
   // d425：画面填充模式持久化（player.fit_mode；越界一律回默认 0 自动）
   cfg.player_fit_mode = get_int("player.fit_mode", cfg.player_fit_mode);
   if (cfg.player_fit_mode < 0 || cfg.player_fit_mode > 3) cfg.player_fit_mode = 0;
+  // d610：音频波纹类型（player.visualizer，字符串）——默认 2 频谱柱；非法值回默认 2
+  //（d609：默认不是"关"；用户显式写 "off" 才是关）。
+  if (auto* viz = get("player.visualizer"); viz) {
+    static const char* const kNames[] = {"off", "rings", "bars", "pulse", "dots", "ripple", "glow"};
+    int m = -1;
+    for (int i = 0; i < 7; ++i) {
+      if (*viz == kNames[i]) {
+        m = i;
+        break;
+      }
+    }
+    if (m >= 0) cfg.player_visualizer = m;
+  }
+  if (cfg.player_visualizer < 0 || cfg.player_visualizer > 6) cfg.player_visualizer = 2;
 
   // —— v0.6.4：自动更新（update 组；检查节奏 = 启动一次 + 每 4 小时，d454）——
   {
@@ -424,33 +411,30 @@ Config Config::load(const std::string& path) {
     int idx = 0;
     for (const auto& raw : j.proxies) {
       if (up.proxies.size() >= 16) break;
-      auto fs = [&](const char* k) -> const std::string* {
-        auto it = raw.f.find(k);
-        return it == raw.f.end() ? nullptr : &it->second;
-      };
+      auto fs = [&](const char* k) { return find_kv(raw.f, k); };
       UpdateProxy p;
       if (auto* v = fs("name"); v && !v->empty()) p.name = *v;
       if (auto* v = fs("prefix"); v) p.prefix = *v;
       if (auto* v = fs("template"); v) p.url_template = *v;
       if (auto* v = fs("enabled"); v) p.enabled = (*v == "true" || *v == "1");
-      ++idx;
+      const int cur = idx++;
       if (p.prefix.empty() == p.url_template.empty()) {
-        FR_LOG_WARN("[APP] update.proxies[{}] prefix/template 必须二选一，已跳过", idx - 1);
+        FR_LOG_WARN("[APP] update.proxies[{}] prefix/template 必须二选一，已跳过", cur);
         continue;
       }
       if (!p.prefix.empty()) {
         if (!is_secure_url(p.prefix)) {
-          FR_LOG_WARN("[APP] update.proxies[{}] prefix 非 HTTPS，已跳过", idx - 1);
+          FR_LOG_WARN("[APP] update.proxies[{}] prefix 非 HTTPS，已跳过", cur);
           continue;
         }
         if (p.prefix.back() != '/') p.prefix += '/';
       } else {
         if (p.url_template.find("{url}") == std::string::npos || !is_secure_url(p.url_template)) {
-          FR_LOG_WARN("[APP] update.proxies[{}] template 缺 {{url}} 或非 HTTPS，已跳过", idx - 1);
+          FR_LOG_WARN("[APP] update.proxies[{}] template 缺 {{url}} 或非 HTTPS，已跳过", cur);
           continue;
         }
       }
-      if (p.name.empty()) p.name = "proxy" + std::to_string(idx);
+      if (p.name.empty()) p.name = "proxy" + std::to_string(cur + 1);
       up.proxies.push_back(std::move(p));
     }
     FR_LOG_INFO("[APP] 更新配置：enabled={} auto_check={} interval={}h startup={}s proxies={}",
@@ -582,16 +566,7 @@ size_t drill_group(const std::string& t, const std::string& group_path, size_t* 
 
 bool Config::patch(const std::string& path, const std::vector<PatchKV>& kvs) {
   std::string text;
-  {
-    std::ifstream f(path, std::ios::binary);
-    if (f) {
-      std::ostringstream ss;
-      ss << f.rdbuf();
-      text = ss.str();
-    } else {
-      text = "{}\n";
-    }
-  }
+  if (!platform::read_text_file(path, &text)) text = "{}\n";
   bool changed = false;
   for (const auto& kv : kvs) {
     size_t lb = 0, rb = 0;

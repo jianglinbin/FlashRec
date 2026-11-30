@@ -1,5 +1,7 @@
 #include "update/version.h"
 
+#include "app/str_util.h"
+
 #include <algorithm>
 #include <charconv>
 #include <cstdint>
@@ -8,16 +10,6 @@
 namespace fr {
 
 namespace {
-
-std::string_view trim(std::string_view s) {
-  while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r' ||
-                        s.front() == '\n'))
-    s.remove_prefix(1);
-  while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r' ||
-                        s.back() == '\n'))
-    s.remove_suffix(1);
-  return s;
-}
 
 bool parse_number(std::string_view s, int* out) {
   if (s.empty()) return false;
@@ -82,7 +74,7 @@ int compare_identifier(std::string_view a, std::string_view b) {
 bool parse_semver(std::string_view text, SemVer* out) {
   if (!out) return false;
   *out = SemVer{};
-  text = trim(text);
+  text = trim_view(text);
   if (text.empty()) return false;
   if (text.front() == 'v' || text.front() == 'V') text.remove_prefix(1);
 

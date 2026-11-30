@@ -243,6 +243,41 @@ static int scan_impl(void) {
 
 // ---------- 对外接口 ----------
 
+// d604：SSDP 扫描会跳过「不支持组播」的接口（虚拟网卡常见），而 AirPlay 的 device_id
+// 恰恰需要这类接口的物理 MAC。这里做一次放宽条件的兜底扫描：任何 Up 且非 loopback、
+// 带 6 字节物理地址的适配器都接受。取不到再让调用方回退。
+#ifdef _WIN32
+static int any_physical_mac(unsigned char out[6]) {
+  ULONG size = 16 * 1024;
+  IP_ADAPTER_ADDRESSES* adapts = NULL;
+  ULONG ret = ERROR_BUFFER_OVERFLOW;
+  for (int attempt = 0; attempt < 3 && ret == ERROR_BUFFER_OVERFLOW; ++attempt) {
+    free(adapts);
+    adapts = (IP_ADAPTER_ADDRESSES*)malloc(size);
+    if (!adapts) return 0;
+    ret = GetAdaptersAddresses(AF_INET,
+                               GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST |
+                                   GAA_FLAG_SKIP_DNS_SERVER,
+                               NULL, adapts, &size);
+  }
+  if (ret != NO_ERROR) {
+    free(adapts);
+    return 0;
+  }
+  int found = 0;
+  for (IP_ADAPTER_ADDRESSES* a = adapts; a != NULL; a = a->Next) {
+    if (a->OperStatus != IfOperStatusUp) continue;
+    if (a->IfType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
+    if (a->PhysicalAddressLength != 6) continue;
+    memcpy(out, a->PhysicalAddress, 6);
+    found = 1;
+    break;
+  }
+  free(adapts);
+  return found;
+}
+#endif
+
 // d267：取首个物理网卡的 MAC（AirPlay device_id 身份源）。
 // 列表已按"物理优先"排序，首条 has_mac 即物理网卡 MAC；全部无 MAC（纯虚拟
 // 环境）返回 0，调用方回退"随机生成 + 持久化"（避免重启换身份被 iOS 视为新设备）。
@@ -255,6 +290,9 @@ int fr_net_if_hwaddr(unsigned char out[6]) {
       return 1;
     }
   }
+#ifdef _WIN32
+  if (any_physical_mac(out)) return 1;
+#endif
   return 0;
 }
 

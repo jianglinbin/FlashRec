@@ -111,7 +111,7 @@ DialogContent build_content(NVGcontext* vg, const Theme& t, const UpdateUi& u, f
       break;
     case UpdateStage::UpToDate:
       // d532：标题带远端版本号；快照缺失时退回当前版本号兜底（不为空才显示 fmt）
-      c.title = i18n::trf(i18n::StrId::UpdDlgTitleUpToDate,
+      c.title = i18n::trf(i18n::StrId::UpdDlgTitleUpToDateFmt,
                           {u.version[0] ? u.version : u.current});
       break;
     case UpdateStage::Skipped: c.title = tr(i18n::StrId::UpdDlgTitleSkipped); break;
@@ -409,12 +409,7 @@ void draw_update_dialog(NVGcontext* vg, const Theme& t, float win_w, float win_h
   const DialogContent& c = p.content;
 
   // 全屏遮罩（压暗底层；点击不关闭 —— 主线程通过按钮意图处理）
-  nvgGlobalAlpha(vg, 0.55f);
-  nvgBeginPath(vg);
-  nvgRect(vg, 0.f, 0.f, win_w, win_h);
-  nvgFillColor(vg, nvgRGBA(0x00, 0x00, 0x00, 160));
-  nvgFill(vg);
-  nvgGlobalAlpha(vg, 1.f);
+  draw_scrim(vg, win_w, win_h);
 
   // 卡片（不透明，避免区域重绘在遮罩上叠色）
   rounded_rect(vg, lay.x, lay.y, lay.w, lay.h, L.ctxRadius, t.topBarBg);

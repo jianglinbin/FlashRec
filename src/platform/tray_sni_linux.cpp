@@ -24,6 +24,12 @@ namespace tray {
 
 namespace {
 
+// 失败收尾（d562）：释放半成品消息并原样返回错误码（两处回复路径共用）
+int drop_reply(sd_bus_message* m, int r) {
+  sd_bus_message_unref(m);
+  return r;
+}
+
 constexpr int kIconSize = 24;
 constexpr const char* kSniIface = "org.kde.StatusNotifierItem";
 constexpr const char* kSniPath = "/StatusNotifierItem";
@@ -196,8 +202,6 @@ void append_item_props(sd_bus_message* m, const TrayMenuItem& it, int* r) {
 
 // vtable handler 的 m 是请求消息（只读）；回复须 new_method_return 后构造并
 // send（d85：直接往 m append 返回 -EPERM，曾致 GetLayout 全线失败、菜单缺失）。
-// vtable handler 的 m 是请求消息（只读）；回复须 new_method_return 后构造并
-// send（d85：直接往 m append 返回 -EPERM，曾致 GetLayout 全线失败、菜单缺失）。
 int menu_get_layout(sd_bus_message* m, void* userdata, sd_bus_error* err) {
   (void)userdata; (void)err;
   if (!g_s) return sd_bus_error_set(err, "fr.TrayError", "tray not ready");
@@ -296,10 +300,7 @@ int menu_get_property(sd_bus_message* m, void* userdata, sd_bus_error* err) {
       r = sd_bus_message_append(reply, "s", s_val);
   }
   if (r >= 0) r = sd_bus_message_close_container(reply);
-  if (r < 0) {
-    sd_bus_message_unref(reply);
-    return r;
-  }
+  if (r < 0) return drop_reply(reply, r);
   r = sd_bus_message_send(reply);
   sd_bus_message_unref(reply);
   return r < 0 ? r : 1;
@@ -343,10 +344,7 @@ int menu_get_group(sd_bus_message* m, void* userdata, sd_bus_error* err) {
     if (r >= 0) r = sd_bus_message_close_container(reply);
   }
   if (r >= 0) r = sd_bus_message_close_container(reply);
-  if (r < 0) {
-    sd_bus_message_unref(reply);
-    return r;
-  }
+  if (r < 0) return drop_reply(reply, r);
   r = sd_bus_message_send(reply);
   sd_bus_message_unref(reply);
   return r < 0 ? r : 1;

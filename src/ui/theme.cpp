@@ -1,35 +1,19 @@
 #include "ui/theme.h"
 
+#include "app/color.h"
+
 #include <cstring>
 
 namespace fr {
 
+NVGcolor to_nvg_color(const color::Rgba& c) {
+  return nvgRGBAf(c.r / 255.f, c.g / 255.f, c.b / 255.f, c.a);
+}
+
 NVGcolor parse_color(const char* s) {
-  if (!s) return nvgRGBf(1, 0, 1);
-  while (*s == ' ') s++;
-  if (s[0] == '#') {
-    unsigned v = 0;
-    size_t len = strlen(s + 1);
-    if (len >= 6) {
-      for (int i = 1; i <= 6; i++) {
-        char c = s[i];
-        v <<= 4;
-        if (c >= '0' && c <= '9') v |= (unsigned)(c - '0');
-        else if (c >= 'a' && c <= 'f') v |= (unsigned)(c - 'a' + 10);
-        else if (c >= 'A' && c <= 'F') v |= (unsigned)(c - 'A' + 10);
-        else return nvgRGBf(1, 0, 1);
-      }
-      return nvgRGB((v >> 16) & 0xff, (v >> 8) & 0xff, v & 0xff);
-    }
-    return nvgRGBf(1, 0, 1);
-  }
-  if (strncmp(s, "rgba(", 5) == 0) {
-    float r = 0, g = 0, b = 0, a = 0;
-    if (sscanf(s + 5, "%f,%f,%f,%f", &r, &g, &b, &a) == 4)
-      return nvgRGBAf(r / 255.f, g / 255.f, b / 255.f, a);
-    return nvgRGBf(1, 0, 1);
-  }
-  return nvgRGBf(1, 0, 1);
+  color::Rgba c;
+  if (s && color::parse(s, &c)) return to_nvg_color(c);
+  return nvgRGBf(1, 0, 1);  // 解析失败：洋红哨兵（沿用旧行为）
 }
 
 namespace {

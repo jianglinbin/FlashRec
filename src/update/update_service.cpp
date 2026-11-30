@@ -8,6 +8,7 @@
 #include <utility>
 
 #include "app/log.h"
+#include "app/str_util.h"
 #include "update/release_info.h"
 #include "update/version.h"
 
@@ -43,9 +44,7 @@ std::string endpoint_order_text(const std::vector<RankedEndpoint>& endpoints) {
 
 template <size_t N>
 void copy_fixed(char (&dst)[N], const std::string& src) {
-  const size_t n = std::min(src.size(), N - 1);
-  if (n > 0) std::memcpy(dst, src.data(), n);
-  std::memset(dst + n, 0, N - n);
+  copy_truncated(dst, N, src);
 }
 
 template <size_t N>

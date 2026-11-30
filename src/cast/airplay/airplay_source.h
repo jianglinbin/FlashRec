@@ -22,6 +22,7 @@
 
 #include "app/config.h"
 #include "app/event_bus.h"
+#include "app/media_sink.h"
 
 struct raop_s;
 struct dnssd_s;
@@ -34,7 +35,7 @@ class AirplayStream;
 
 class AirplaySource {
  public:
-  AirplaySource(EventBus& bus, const Config& cfg);
+  AirplaySource(EventBus& bus, const Config& cfg, MediaSink* sink);
   ~AirplaySource();
   AirplaySource(const AirplaySource&) = delete;
   AirplaySource& operator=(const AirplaySource&) = delete;
@@ -93,6 +94,7 @@ class AirplaySource {
 
   EventBus& bus_;
   const Config& cfg_;
+  MediaSink* sink_ = nullptr;  // 数据面出口（PlayerController；主线程构造时注入）
 
   std::unique_ptr<AirplayStream> stream_;  // 数据面（M1 回收；lib 头不进本头）
 
@@ -114,6 +116,12 @@ class AirplaySource {
   //   （check_snapshot/teardown）读写。用于区分「DLNA 接管」与「本会话 SetUri
   //   尚未被播放侧消化」两种来源非 AirPlay 的瞬时态。
   bool owned_ = false;
+  // d622：整栈重启改为事件驱动（不再固定等待）——
+  //   Stopped 时按「连接是否还在 + 本次 reset 类型」当场决定：
+  //     · 连接已归零 = 用户已离开 → 不重启（重启只会制造 mDNS 空窗）
+  //     · 仍有连接且 last_reset_type_==0 = nohold 换设备接管 → 不重启（抢投）
+  //     · 仍有连接且不是接管 = 手机按了停止但 RTSP 还活着 → 立即重启（d321 原意）
+  int last_reset_type_ = -1;
 };
 
 }  // namespace fr::cast

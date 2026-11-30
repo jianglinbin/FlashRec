@@ -76,11 +76,6 @@ class EndpointPolicy {
   void note_failure(const std::string& id, long long now_sec) {
     health_.note_failure(id, now_sec);
   }
-  bool cooling(const std::string& id, long long now_sec) const {
-    return !health_.available(id, now_sec);
-  }
-  const EndpointHealth& health() const { return health_; }
-
   // 按阶段记录上次胜者（API / 清单）
   std::string api_sticky;
   std::string manifest_sticky;

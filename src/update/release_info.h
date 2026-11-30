@@ -35,7 +35,6 @@ struct ReleaseManifest {
   bool valid = false;
 
   const ReleaseAsset* asset(AssetKind kind) const;
-  bool has_signature() const { return !signature.empty(); }
 };
 
 struct ReleaseApiAsset {

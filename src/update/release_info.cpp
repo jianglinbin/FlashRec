@@ -5,7 +5,9 @@
 #include <cmath>
 #include <map>
 
-#include "update/json_lite.h"
+#include "app/json.h"
+#include "app/str_util.h"
+#include "update/verify.h"
 #include "update/version.h"
 
 namespace fr {
@@ -16,32 +18,7 @@ constexpr size_t kMaxAssetName = 160;
 constexpr size_t kMaxNotesBytes = 2048;  // d519：双语分存，600 会截断中文段（~720B 实测）
 constexpr long long kMaxAssetSize = 8LL * 1024 * 1024 * 1024;  // 8GB 防御上限
 
-bool starts_with(std::string_view s, std::string_view p) {
-  return s.size() >= p.size() && s.substr(0, p.size()) == p;
-}
-bool ends_with(std::string_view s, std::string_view p) {
-  return s.size() >= p.size() && s.substr(s.size() - p.size()) == p;
-}
-
-std::string_view trim_view(std::string_view s) {
-  while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r' ||
-                        s.front() == '\n'))
-    s.remove_prefix(1);
-  while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r' ||
-                        s.back() == '\n'))
-    s.remove_suffix(1);
-  return s;
-}
-
-bool is_hex64(std::string_view s) {
-  if (s.size() != 64) return false;
-  for (char c : s) {
-    const bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
-                    (c >= 'A' && c <= 'F');
-    if (!ok) return false;
-  }
-  return true;
-}
+bool is_hex64(std::string_view s) { return update::is_sha256_hex(s); }
 
 void sanitize_text(std::string* s) {
   std::string out;
@@ -75,44 +52,8 @@ void parse_asset(const json::Value& assets, const char* key, std::string_view ve
 
   out->name = name->string;
   out->size = static_cast<long long>(size->number);
-  out->sha256 = sha->string;
-  std::transform(out->sha256.begin(), out->sha256.end(), out->sha256.begin(),
-                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  out->sha256 = fr::to_lower_ascii(sha->string);
   out->valid = true;
-}
-
-std::string xml_unescape(std::string_view s) {
-  std::string out;
-  out.reserve(s.size());
-  for (size_t i = 0; i < s.size(); ++i) {
-    if (s[i] != '&') {
-      out.push_back(s[i]);
-      continue;
-    }
-    const size_t semi = s.find(';', i + 1);
-    if (semi == std::string_view::npos || semi - i > 10) {
-      out.push_back(s[i]);
-      continue;
-    }
-    const std::string_view ent = s.substr(i + 1, semi - i - 1);
-    if (ent == "amp")
-      out.push_back('&');
-    else if (ent == "lt")
-      out.push_back('<');
-    else if (ent == "gt")
-      out.push_back('>');
-    else if (ent == "quot")
-      out.push_back('"');
-    else if (ent == "apos")
-      out.push_back('\'');
-    else if (ent == "#39")
-      out.push_back('\'');
-    else {
-      out.append(s.substr(i, semi - i + 1));
-    }
-    i = semi;
-  }
-  return out;
 }
 
 std::string_view attr_value(std::string_view tag, std::string_view name) {
@@ -128,21 +69,11 @@ std::string_view attr_value(std::string_view tag, std::string_view name) {
 // GitHub 资产 digest："sha256:<64hex>"（前缀大小写不敏感，也接受裸 hex）。
 std::string parse_api_digest(std::string_view digest) {
   constexpr std::string_view kPrefix = "sha256:";
-  if (digest.size() >= kPrefix.size()) {
-    bool prefix = true;
-    for (size_t i = 0; i < kPrefix.size(); ++i) {
-      if (std::tolower(static_cast<unsigned char>(digest[i])) != kPrefix[i]) {
-        prefix = false;
-        break;
-      }
-    }
-    if (prefix) digest.remove_prefix(kPrefix.size());
-  }
+  if (digest.size() >= kPrefix.size() &&
+      fr::to_lower_ascii(digest.substr(0, kPrefix.size())) == kPrefix)
+    digest.remove_prefix(kPrefix.size());
   if (!is_hex64(digest)) return {};
-  std::string out(digest);
-  std::transform(out.begin(), out.end(), out.begin(),
-                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-  return out;
+  return fr::to_lower_ascii(digest);
 }
 
 }  // namespace
@@ -175,10 +106,10 @@ bool is_safe_asset_name(std::string_view name) {
 
 AssetKind classify_asset(std::string_view name) {
   if (!is_safe_asset_name(name)) return AssetKind::None;
-  if (ends_with(name, "-win64-setup.exe")) return AssetKind::WindowsSetup;
-  if (ends_with(name, "-win64.zip")) return AssetKind::WindowsZip;
-  if (ends_with(name, "-x86_64.AppImage")) return AssetKind::LinuxAppImage;
-  if (starts_with(name, "flashrec_") && ends_with(name, "_amd64.deb"))
+  if (name.ends_with("-win64-setup.exe")) return AssetKind::WindowsSetup;
+  if (name.ends_with("-win64.zip")) return AssetKind::WindowsZip;
+  if (name.ends_with("-x86_64.AppImage")) return AssetKind::LinuxAppImage;
+  if (name.starts_with("flashrec_") && name.ends_with("_amd64.deb"))
     return AssetKind::LinuxDeb;
   return AssetKind::None;
 }
@@ -255,7 +186,7 @@ void split_bilingual_notes(std::string_view body, std::string* zh, std::string* 
     const bool last = eol == std::string_view::npos;
     std::string_view line = body.substr(pos, last ? body.size() - pos : eol - pos);
     pos = last ? body.size() + 1 : eol + 1;
-    const std::string_view t = trim_view(line);
+    const std::string_view t = fr::trim_view(line);
     if (t.empty()) continue;
     if (dst == zh && t.front() == '#' &&
         t.find("(English)") != std::string_view::npos) {
@@ -359,7 +290,7 @@ bool parse_manifest(std::string_view json, ReleaseManifest* out, std::string* er
 
   out->published_at = root.get_string("published_at");
   out->release_url = root.get_string("release_url");
-  if (!out->release_url.empty() && !starts_with(out->release_url, "https://"))
+  if (!out->release_url.empty() && !out->release_url.starts_with("https://"))
     out->release_url.clear();
   out->notes = root.get_string("notes");
   sanitize_text(&out->notes);
@@ -392,7 +323,7 @@ bool build_manifest_from_release(const ReleaseInfo& info, ReleaseManifest* out) 
   out->schema = 1;
   out->version = info.version;
   out->published_at = info.published_at;
-  if (starts_with(info.html_url, "https://")) out->release_url = info.html_url;
+  if (info.html_url.starts_with("https://")) out->release_url = info.html_url;
   split_bilingual_notes(info.body, &out->notes, &out->notes_en);
   sanitize_text(&out->notes);
   truncate_utf8(&out->notes, kMaxNotesBytes);
@@ -442,20 +373,18 @@ bool apply_sha256sums(std::string_view text, ReleaseManifest* manifest) {
         text.substr(pos, eol == std::string_view::npos ? std::string_view::npos : eol - pos);
     pos = eol == std::string_view::npos ? text.size() : eol + 1;
     if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
-    line = trim_view(line);
+    line = fr::trim_view(line);
     if (line.empty() || line.front() == '#') continue;
 
     size_t sep = 0;
     while (sep < line.size() && line[sep] != ' ' && line[sep] != '\t') ++sep;
     if (sep == line.size()) continue;
     const std::string_view hash = line.substr(0, sep);
-    std::string_view name = trim_view(line.substr(sep));
+    std::string_view name = fr::trim_view(line.substr(sep));
     if (!name.empty() && name.front() == '*') name.remove_prefix(1);
     if (!is_hex64(hash) || !is_safe_asset_name(name)) continue;
 
-    std::string value(hash);
-    std::transform(value.begin(), value.end(), value.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    const std::string value = fr::to_lower_ascii(hash);
     const std::string key(name);
     auto it = sums.find(key);
     if (it == sums.end())
@@ -516,7 +445,7 @@ bool parse_atom_latest(std::string_view xml, std::string* tag, std::string* url,
     return false;
   }
   const std::string title =
-      xml_unescape(trim_view(e.substr(t_open + 1, t_close - t_open - 1)));
+      xml_unescape(fr::trim_view(e.substr(t_open + 1, t_close - t_open - 1)));
   if (title.empty()) {
     if (err) *err = "atom: empty title";
     return false;

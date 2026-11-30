@@ -26,6 +26,10 @@ class Sha256 {
 
 std::string sha256_hex(std::string_view data);
 
+// 64 位十六进制摘要格式校验（大小写均接受）。release_info / downloader 共用一份，
+// 避免两处实现宽严不一（旧 downloader 只收小写 → 直接传大写摘要会被误判）。
+bool is_sha256_hex(std::string_view s);
+
 // 流式读取文件计算十六进制摘要；失败返回 false 并写 error。
 bool sha256_file(const std::string& path, std::string* hex, std::string* error);
 

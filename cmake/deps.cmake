@@ -179,25 +179,8 @@ else()
   set(NANOVG_INCLUDE_DIR ${nanovg_SOURCE_DIR}/src)
 endif()
 
-# ---- libmpv（Windows：预编译开发包；Linux：pkg-config 系统库）----
-if (WIN32)
-  set(MPV_DIR ${FR_ROOT}/third_party/mpv)
-  if (EXISTS ${MPV_DIR}/libmpv.dll.a)
-    set(MPV_LIBRARY ${MPV_DIR}/libmpv.dll.a)
-    set(MPV_DLL ${MPV_DIR}/libmpv-2.dll)
-  elseif (EXISTS ${MPV_DIR}/lib/x86_64/libmpv.dll.a)
-    set(MPV_LIBRARY ${MPV_DIR}/lib/x86_64/libmpv.dll.a)
-    set(MPV_DLL ${MPV_DIR}/lib/x86_64/libmpv-2.dll)
-  else()
-    message(FATAL_ERROR "缺 third_party/mpv —— 先执行: bash tools/fetch_deps.sh")
-  endif()
-  set(MPV_INCLUDE_DIR ${MPV_DIR}/include)
-else()
-  find_package(PkgConfig REQUIRED)
-  pkg_check_modules(MPV REQUIRED IMPORTED_TARGET mpv)
-  set(MPV_LIBRARY PkgConfig::MPV)   # IMPORTED target 自带 include 目录与链接
-  set(MPV_INCLUDE_DIR)
-endif()
+# ---- libmpv 已整体退场（d54x：GStreamer 全量替换，零 mpv 依赖）----
+# 播放/缩略图/可播性探测三处 mpv 实例全部改由 GStreamer 承担，见 cmake/gstreamer.cmake。
 
 # ---- UxPlay lib（内嵌 AirPlay，d237）----
 # 必须在最后：它依赖上面已经定好的 FR_ROOT，且它导出的 FR_AIRPLAY_SOURCES /
@@ -248,4 +231,137 @@ fr_patch_toggle_file(${_mirror01_enable}
                                "raop_rtp_mirror: empty type-0x01 packet ignored (FLASHREC d315), keep stream");
                     break;
                 }]=]
+  "AIRPLAY_EMBED_PLAN.md")
+
+# —— UxPlay 音频补丁（d581，取代 d578）：头部断档改为「有时限的跳过」 ——
+# d578 只按**帧数**判断（连续缺 30 帧才跳），且跳过去的那格不保证已填充。真机二次实证
+# （2026-11-30 12:05:17.594，iPhone17,1）：只发生 1 次跳，随后整整 2.78s 无声，然后
+# ~300 帧在 11ms 内一次排空（「音频时线修正：偏离 -3242ms」）。
+# 256 帧 × 10.9ms = 2.79s —— 卡住的是 `entry_count < RAOP_BUFFER_LENGTH` 这条"等 resend"
+# 分支：跳完之后头部仍留着一段 1..29 帧的**永久空洞**（切内容时旧 seqnum 的包在发送端已
+# 不存在，resend 永远无人应答），帧数阈值够不到、跳也跳不过去，于是一直等到缓冲区写满，
+# 再把积压一次性吐出来（听感 = 静音几秒 + 一段挤在一起的怪音）。
+# 新策略（任何大小的永久空洞都能在 ~100ms 内恢复）：
+#   1) 向前扫描找到**第一个已填充**条目；
+#   2) 距离 > fr_gap_skip 帧，或头部连续未填充超过 fr_wait_us（resend 无人应答）→ 跳过去；
+#   3) 绝不跳到未填充条目 —— 跳一次必须前进；
+#   4) 前方一个填充条目都没有 → 头部直接对齐 last_seqnum，否则永远卡住；
+#   5) 其余情况仍按原逻辑等 resend（真实抖动只有 1–3 帧，iPhone 三重发送 ~30ms 内补齐）。
+option(FR_AIRPLAY_RAOP_GAP_PATCH "UxPlay 音频补丁：seqnum 头部断档有时限跳过" ON)
+set(_raop_gap_enable ${FR_AIRPLAY_RAOP_GAP_PATCH})
+if (NOT FR_AIRPLAY)
+  set(_raop_gap_enable OFF)  # AirPlay 整体关掉时强制还原，源码树不留半补丁状态
+endif()
+# (a) 声明头部缺失计时器（函数级 static：dequeue 只被单条 RTP 音频线程驱动）
+fr_patch_toggle_file(${_raop_gap_enable}
+  "${FR_ROOT}/third_party/uxplay/lib/raop_buffer.c"
+  "uxplay 音频补丁"
+  "lib/raop_buffer.c dequeue 头部缺失计时器"
+  [=[
+    assert(raop_buffer);
+
+    /* Calculate number of entries in the current buffer */]=]
+  [=[
+    assert(raop_buffer);
+
+    /* FLASHREC-PATCH d581 (cmake/deps.cmake): monotonic clock for the head-missing
+     * wait in the gap-jump block below. A function-level static is enough here: the
+     * dequeue path is driven by one RTP audio thread, and it is cleared whenever the
+     * head is present again (see the end of the resend branch). */
+    static uint64_t fr_head_since_us = 0;
+
+    /* Calculate number of entries in the current buffer */]=]
+  "AIRPLAY_EMBED_PLAN.md")
+# (b) dequeue 的头部断档判定
+fr_patch_toggle_file(${_raop_gap_enable}
+  "${FR_ROOT}/third_party/uxplay/lib/raop_buffer.c"
+  "uxplay 音频补丁"
+  "lib/raop_buffer.c dequeue 头部断档跳过"
+  [=[
+    if (no_resend) {
+        /* If we do no resends, always return the first entry */
+    } else if (!entry->filled) {
+        /* Check how much we have space left in the buffer */
+        if (entry_count < RAOP_BUFFER_LENGTH) {
+            /* Return nothing and hope resend gets on time */
+            return NULL;
+        }
+        /* Risk of buffer overrun, return empty buffer */
+    }]=]
+  [=[
+    if (no_resend) {
+        /* If we do no resends, always return the first entry */
+    } else if (!entry->filled) {
+        /* FLASHREC-PATCH d581 (cmake/deps.cmake): time-bounded head-gap jump.
+         *
+         * d578 jumped only after 30 consecutive missing frames, and the landing
+         * entry was not checked for being filled. Field evidence (2026-11-30
+         * 12:05:17.594, iPhone17,1): exactly one jump, then 2.78 s of silence,
+         * then ~300 queued frames drained in 11 ms ("audio timeline drift
+         * -3242 ms"). 256 entries x 10.9 ms = 2.79 s, i.e. the stall was the
+         * "wait for resend until the buffer is full" branch: after the jump a
+         * 1..29 frame permanent hole remained at the head (the sender no longer
+         * has those seqnums, so no resend can ever answer), which is below the
+         * frame threshold and therefore waited until the whole buffer filled up.
+         *
+         * This version bounds the wait by TIME, so a permanent hole of any size
+         * recovers within ~100 ms instead of seconds. */
+        const int fr_gap_skip = 8;          /* ~87 ms of AAC-ELD frames */
+        const uint64_t fr_wait_us = 80000;  /* 80 ms: one resend round-trip */
+#if defined(_WIN32) || defined(WIN32)
+        const uint64_t fr_now_us = (uint64_t) GetTickCount64() * 1000ULL;
+#else
+        struct timeval fr_tv;
+        gettimeofday(&fr_tv, NULL);  /* wall clock is fine for an 80 ms window */
+        const uint64_t fr_now_us =
+            (uint64_t) fr_tv.tv_sec * 1000000ULL + (uint64_t) fr_tv.tv_usec;
+#endif
+        unsigned short fr_scan = raop_buffer->first_seqnum;
+        int fr_gap = 0;
+        int fr_found;
+        while (seqnum_cmp(fr_scan, raop_buffer->last_seqnum) <= 0) {
+            if (raop_buffer->entries[fr_scan % RAOP_BUFFER_LENGTH].filled) {
+                break;
+            }
+            fr_scan++;
+            fr_gap++;
+        }
+        fr_found = (seqnum_cmp(fr_scan, raop_buffer->last_seqnum) <= 0);
+        if (fr_head_since_us == 0) {
+            fr_head_since_us = fr_now_us;
+        }
+        if (fr_found && (fr_gap > fr_gap_skip ||
+                         fr_now_us - fr_head_since_us >= fr_wait_us)) {
+            const unsigned int fr_waited_ms =
+                (unsigned int) ((fr_now_us - fr_head_since_us) / 1000ULL);
+            raop_buffer->first_seqnum = fr_scan;
+            entry = &raop_buffer->entries[fr_scan % RAOP_BUFFER_LENGTH];
+            fr_head_since_us = 0;
+            logger_log(raop_buffer->logger, LOGGER_INFO,
+                       "raop_buffer: head gap of %d frames (%u ms wait), jump to seqnum %u, buffer %d entries (FLASHREC d581)",
+                       fr_gap, fr_waited_ms, (unsigned) fr_scan, (int) entry_count);
+        } else if (!fr_found) {
+            /* Nothing filled ahead: slip the head to the newest point, otherwise the
+             * stream would stall until the buffer overruns (the d578 behaviour). */
+            raop_buffer->first_seqnum = raop_buffer->last_seqnum;
+            fr_head_since_us = 0;
+            logger_log(raop_buffer->logger, LOGGER_INFO,
+                       "raop_buffer: no filled entry ahead, resync head to seqnum %u (FLASHREC d581)",
+                       (unsigned) raop_buffer->last_seqnum);
+            return NULL;
+        } else if (entry_count < RAOP_BUFFER_LENGTH) {
+            /* Small, young gap: return nothing and hope resend gets on time */
+            return NULL;
+        } else {
+            /* Risk of buffer overrun while the wait clock is still young: drop the
+             * head so the next call re-scans (never spin on the same entry). */
+            raop_buffer->first_seqnum += 1;
+            return NULL;
+        }
+    }
+
+    /* Head is present again: clear the head-missing clock (FLASHREC d581). */
+    if (entry->filled) {
+        fr_head_since_us = 0;
+    }]=]
   "AIRPLAY_EMBED_PLAN.md")

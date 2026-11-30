@@ -60,13 +60,6 @@ class WindowGLFW {
   // Windows: WM_ENTERSIZEMOVE/EXITSIZEMOVE 区间；Linux/macOS: 恒 false
   // （X11/Wayland 无对应信号，且其事件循环本身不阻塞，无需降级）。
   bool interactive_resize() const { return resizing_; }
-  // 窗口尺寸刚变化过（消费式：读取后清零）。渲染线程据此决定是否对齐 FBO。
-  bool take_size_dirty() {
-    const bool d = size_dirty_;
-    size_dirty_ = false;
-    return d;
-  }
-
   // —— 统一窗口拖拽（d39：全平台一致，纯 GLFW API，无 OS 模态循环）——
   // 窗口边缘/角落命中（客户区坐标）。返回 None = 非边缘带。
   // 几何：直边 6px 带；贴角 18px 正方形（四角优先，角内部无死区）。
@@ -199,7 +192,6 @@ class WindowGLFW {
   // 用户拖拽调整窗口大小中（d39 起由统一拖拽状态机驱动，Windows wndproc 同写此标记）；
   // 渲染线程据此冻结 FBO 重建、降级为旧纹理拉伸。
   void set_resizing(bool on) { resizing_ = on; }
-  void mark_size_dirty() { size_dirty_ = true; }
 
 #ifdef _WIN32
   // 子类化链：原窗口过程（resize_wndproc 回调需要）
@@ -211,7 +203,6 @@ class WindowGLFW {
   int fs_sx_ = 0, fs_sy_ = 0, fs_sw_ = 0, fs_sh_ = 0;   // 全屏前的窗口矩形
   void* wndproc_old_ = nullptr;                          // 原窗口过程（子类化链）
   bool resizing_ = false;                                // 用户拖拽调整大小中
-  bool size_dirty_ = true;                               // 尺寸待渲染线程对齐
 
   // —— d91：交换闸门（跨线程，故用原子）——
   // swap_gate_closed_：主线程写、渲染线程读。真 = 渲染线程禁止提交缓冲。

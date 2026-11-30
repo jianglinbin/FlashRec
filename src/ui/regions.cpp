@@ -28,14 +28,21 @@ Geom geom_of(NVGcontext* vg, const Theme& t, float w, float h, const PlaybackSna
   g.botY = h - L.botBarH;
   g.cy = g.botY + L.botBarH * 0.5f;
 
-  // 无媒体：时间用等宽占位，布局尺寸不随内容跳动
-  const std::string cur =
-      media_enabled ? format_hms_seconds(snap.position) : std::string("--:--");
-  const std::string left =
-      media_enabled ? "-" + format_hms_seconds(std::max(0.0, snap.duration - snap.position))
-                    : std::string("--:--");
-  const float curW = text_width(vg, L.timeFont, cur.c_str());
-  const float leftW = text_width(vg, L.timeFont, left.c_str());
+  // 无媒体：时间用等宽占位，布局尺寸不随内容跳动。
+  // 热路径（每帧 2~4 次）用栈缓冲，避免每秒上千次 std::string 分配（d569）。
+  char cur[32];
+  char left[32];
+  if (media_enabled) {
+    format_hms_to(cur, snap.position);
+    char tail[32];
+    format_hms_to(tail, std::max(0.0, snap.duration - snap.position));
+    snprintf(left, sizeof(left), "-%s", tail);
+  } else {
+    snprintf(cur, sizeof(cur), "--:--");
+    snprintf(left, sizeof(left), "--:--");
+  }
+  const float curW = text_width_cached(vg, L.timeFont, cur);
+  const float leftW = text_width_cached(vg, L.timeFont, left);
 
   // 左侧：播放 → 上一集 → 下一集（中心按 btnPitch 等距推进）
   float x = L.botBarPadX + L.btnHit * 0.5f;
@@ -130,7 +137,8 @@ PromptLayout prompt_layout_of(NVGcontext* vg, const Theme& t, float w, float h,
 
 UiRegions compute_regions(NVGcontext* vg, const Theme& t, float w, float h,
                           const PlaybackSnapshot& snap, const ViewInput& in,
-                          bool media, bool pip, float fade, bool thumb_enabled) {
+                          bool media, bool pip, float fade, bool thumb_enabled,
+                          const Geom* precomputed) {
   const auto& L = t.layout;
   UiRegions R;
   // has_picture 与 render_loop 同式（picture_ready && 有 uri 的派生值）
@@ -178,12 +186,13 @@ UiRegions compute_regions(NVGcontext* vg, const Theme& t, float w, float h,
   }
 
   // 底栏控件级热区（y 范围与 bar_hit 同式：栏身 ∩ 按钮带）
-  const Geom g = geom_of(vg, t, w, h, snap, media);
+  const Geom g = precomputed != nullptr ? *precomputed
+                                        : geom_of(vg, t, w, h, snap, media);
   const float hs = L.btnHit * 0.5f;
   const float y0 = std::max(g.cy - hs, g.botY);
   const float y1 = std::min(g.cy + hs, h);
   const float bh = y1 - y0;
-  const float timeW = text_width(vg, L.timeFont, "--:--");
+  const float timeW = text_width_cached(vg, L.timeFont, "--:--");
   R.bar_btn[kBtnPlay] = DmgRect{dm(g.btnPlayX - hs), dm(y0), dm(L.btnHit), dm(bh)};
   R.bar_btn[kBtnPrev] = DmgRect{dm(g.btnPrevX - hs), dm(y0), dm(L.btnHit), dm(bh)};
   R.bar_btn[kBtnNext] = DmgRect{dm(g.btnNextX - hs), dm(y0), dm(L.btnHit), dm(bh)};
@@ -217,7 +226,7 @@ UiRegions compute_regions(NVGcontext* vg, const Theme& t, float w, float h,
   const float kb_alpha = kb_active ? 1.f : 0.f;
   if (!pip && thumb_enabled && R.has_picture && snap.duration > 0 &&
       std::max(fade, kb_alpha) > 0.001f) {
-    const BarHit hb = bar_hit(vg, t, w, h, snap, in, media);
+    const BarHit hb = bar_hit(vg, t, w, h, snap, in, media, &g);
     if (hb.track || in.drag_progress || in.kb_progress || in.now < in.kb_preview_until) {
       R.thumb_visible = true;
       const float p = in.drag_progress ? in.drag_value

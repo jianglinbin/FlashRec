@@ -18,29 +18,45 @@ int* RcDisplay::find(const std::string& name) {
   return nullptr;
 }
 
+namespace {
+
+const std::string* find_arg(const SoapArgs& args, const char* n) {
+  for (auto& [k, v] : args)
+    if (k == n) return &v;
+  return nullptr;
+}
+
+bool require_args(const SoapArgs& args, std::initializer_list<const char*> names, SoapResult* r) {
+  for (auto* n : names) {
+    if (!find_arg(args, n)) {
+      r->ok = false;
+      r->error_code = kErrInvalidArgs;
+      r->error_msg = "Missing " + std::string(n);
+      return false;
+    }
+  }
+  return true;
+}
+
+// d569：三个 service 的 "Invalid action" 错误块共 4 份，收敛为唯一构造。
+SoapResult invalid_action(const std::string& action) {
+  SoapResult r;
+  r.ok = false;
+  r.error_code = kErrInvalidAction;
+  r.error_msg = "Invalid action " + action;
+  return r;
+}
+
+}  // namespace
+
 // ---------------- AVTransport:1 ----------------
 
 SoapResult handle_avtransport(const std::string& action, const SoapArgs& args,
                               const PlaybackSnapshot& snap, const Config& cfg, EventBus& bus,
                               int req_id) {
   SoapResult r;
-  auto find = [&](const char* n) -> const std::string* {
-    for (auto& [k, v] : args)
-      if (k == n) return &v;
-    return nullptr;
-  };
-  auto need = [&](std::initializer_list<const char*> names) -> bool {
-    for (auto* n : names) {
-      auto* v = find(n);
-      if (!v) {
-        r.ok = false;
-        r.error_code = kErrInvalidArgs;
-        r.error_msg = "Missing " + std::string(n);
-        return false;
-      }
-    }
-    return true;
-  };
+  auto find = [&](const char* n) { return find_arg(args, n); };
+  auto need = [&](std::initializer_list<const char*> names) { return require_args(args, names, &r); };
   auto publish = [&](DmrCommand::Type t) {
     DmrCommand c;
     c.type = t;
@@ -205,9 +221,7 @@ SoapResult handle_avtransport(const std::string& action, const SoapArgs& args,
     if (!need({"InstanceID", "NextURI"})) return r;
     publish(DmrCommand::Type::SetNextUri);  // 存 next，EOF 自动消费（R2）
   } else {
-    r.ok = false;
-    r.error_code = kErrInvalidAction;
-    r.error_msg = "Invalid action " + action;
+    return invalid_action(action);
   }
   return r;
 }
@@ -219,23 +233,8 @@ SoapResult handle_rendering_control(const std::string& action, const SoapArgs& a
                                     RcDisplay& rc, int req_id) {
   SoapResult r;
   (void)cfg;
-  auto find = [&](const char* n) -> const std::string* {
-    for (auto& [k, v] : args)
-      if (k == n) return &v;
-    return nullptr;
-  };
-  auto need = [&](std::initializer_list<const char*> names) -> bool {
-    for (auto* n : names) {
-      auto* v = find(n);
-      if (!v) {
-        r.ok = false;
-        r.error_code = kErrInvalidArgs;
-        r.error_msg = "Missing " + std::string(n);
-        return false;
-      }
-    }
-    return true;
-  };
+  auto find = [&](const char* n) { return find_arg(args, n); };
+  auto need = [&](std::initializer_list<const char*> names) { return require_args(args, names, &r); };
 
   if (action == "ListPresets") {
     // 兼容性关键：漏了部分 App 音量面板异常（SPEC §1.2.1）
@@ -298,29 +297,17 @@ SoapResult handle_rendering_control(const std::string& action, const SoapArgs& a
     // 比直接回 401 更糟。改为命中即回值、未命中回标准 401。
     if (!need({"InstanceID"})) return r;
     auto* p = rc.find(action.substr(3));
-    if (!p) {
-      r.ok = false;
-      r.error_code = kErrInvalidAction;
-      r.error_msg = "Invalid action " + action;
-      return r;
-    }
+    if (!p) return invalid_action(action);
     r.out = {{"Current" + action.substr(3), std::to_string(*p)}};
   } else if (action.rfind("Set", 0) == 0) {
     std::string desired = "Desired" + action.substr(3);
     if (!need({"InstanceID", desired.c_str()})) return r;
     auto* p = rc.find(action.substr(3));
-    if (!p) {
-      r.ok = false;
-      r.error_code = kErrInvalidAction;
-      r.error_msg = "Invalid action " + action;
-      return r;
-    }
+    if (!p) return invalid_action(action);
     *p = atoi(find(desired.c_str())->c_str());
     r.notify_now = {{action.substr(3), std::to_string(*p)}};  // Set 存内存回 LastChange
   } else {
-    r.ok = false;
-    r.error_code = kErrInvalidAction;
-    r.error_msg = "Invalid action " + action;
+    return invalid_action(action);
   }
   return r;
 }
@@ -350,9 +337,7 @@ SoapResult handle_connection_manager(const std::string& action, const SoapArgs& 
         {"Status", "OK"},
     };
   } else {
-    r.ok = false;
-    r.error_code = kErrInvalidAction;
-    r.error_msg = "Invalid action " + action;
+    return invalid_action(action);
   }
   return r;
 }

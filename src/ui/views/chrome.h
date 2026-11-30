@@ -19,6 +19,7 @@ struct Theme;
 struct PlaybackSnapshot;
 struct ViewInput;
 struct ViewCallbacks;
+struct Geom;  // ui/regions.h（调用方可传预算好的底栏几何，省一次 geom_of）
 
 // 按钮 id（ButtonFx 数组下标；两态共用同一命名空间，禁止重复占用）
 enum BtnId : int {
@@ -68,7 +69,7 @@ struct BarHit {
 // 底栏控件命中查询（几何唯一来源：绘制、命中、可见度、空白处判定全部走这里）。
 // vg 仅用于量时间文字宽度（几何里时间占位宽与实际文字同源）；可传帧内任意时刻的上下文。
 BarHit bar_hit(NVGcontext* vg, const Theme& t, float w, float h, const PlaybackSnapshot& snap,
-               const ViewInput& in, bool media_enabled);
+               const ViewInput& in, bool media_enabled, const Geom* precomputed = nullptr);
 
 // 中央大播放键半径（暂停时才有实体，但热区几何独立于状态 —— 空白处判定必须能在
 // 绘制之前问出"这一点是否落在中央键上"，否则点中央键会同时被当空白处单击处理）。
@@ -114,6 +115,11 @@ UpdateBtnGeom help_button_geom(NVGcontext* vg, const Theme& t, float win_w,
 void draw_help_button(NVGcontext* vg, const Theme& t, float w, ViewInput& in, ViewCallbacks& cb,
                       const DmgRect* clip = nullptr);
 
+// d569：顶栏右侧按钮簇（从右到左：三键 → 皮肤 → 更新 → 帮助）——待机态与播放态同一份。
+// 调用方只需判 in.fullscreen（全屏不画顶栏），内部各按钮仍各自处理可见性。
+void draw_top_bar_actions(NVGcontext* vg, const Theme& t, float w, ViewInput& in,
+                          ViewCallbacks& cb, const DmgRect* clip = nullptr);
+
 // —— d182：皮肤弹层（绘制/命中共用同一份几何；names = 各皮肤显示名）——
 struct SkinMenuLayout {
   float x = 0, y = 0, w = 0, h = 0, item_h = 0;
@@ -141,7 +147,7 @@ void draw_bottom_bar(NVGcontext* vg, const Theme& t, float w, float h,
                      const PlaybackSnapshot& snap, ViewInput& in, ViewCallbacks& cb,
                      bool media_enabled, float fade, bool show_thumb_preview,
                      float rad = 0.f, int thumb_img = 0,
-                     const DmgRect* clip = nullptr);
+                     const DmgRect* clip = nullptr, const Geom* precomputed = nullptr);
 
 // 常驻迷你进度线（d37）：贴底全宽 2px 细线，alpha = (1-fade)×max —— 面板隐去后
 // 不消失，键盘拖动时兼作预览线（kb_progress_value 驱动）。无会话不画。
@@ -184,6 +190,9 @@ enum class CtxAction {
   // 持久偏好，默认自动。档位名走 i18n FitMode* 键；模式本体见 player_controller.h
   // 的 FitMode 枚举，值一一对应）。
   FitModeMenu, FitModeAuto, FitModeCover, FitModeContain, FitModeStretch,
+  // d610：音频波纹二级子菜单（父条目 + 关闭 + 六型；真值 = settings.json
+  // player.visualizer，0 关 / 1..6 六种；默认 1 环形脉冲，见 d609）。
+  VisualizerMenu, VizOff, VizRings, VizBars, VizPulse, VizDots, VizRipple, VizGlow,
 };
 
 struct CtxMenuItem {
@@ -241,7 +250,8 @@ bool ctx_submenu_bridge_hit(const CtxMenuLayout& parent, const CtxMenuLayout& su
 // 禁止各处手抄列表 —— 此前 release 分支漏掉 DecodeMenu 就是手抄漂移）。
 inline bool ctx_is_submenu_parent(CtxAction a) {
   return a == CtxAction::DecodeMenu || a == CtxAction::WindowZoomMenu ||
-         a == CtxAction::VideoZoomMenu || a == CtxAction::FitModeMenu;
+         a == CtxAction::VideoZoomMenu || a == CtxAction::FitModeMenu ||
+         a == CtxAction::VisualizerMenu;
 }
 
 // hover = 本帧悬停条目下标（调用方用 item_at 算好传入；-1 = 无）。

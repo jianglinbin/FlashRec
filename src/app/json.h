@@ -1,5 +1,5 @@
 #pragma once
-// 更新报文专用最小 JSON 解析器（AUTO_UPDATE_PLAN §3）。
+// 全库唯一 JSON 解析器（app 基础设施，任何层可 include）。
 // 只服务 GitHub API / latest.json 这两个外部输入：严格语法、深度与体积上限、
 // 错误带字节偏移；不依赖第三方库，不参与应用配置解析（Config 用的是 MiniJson）。
 #include <cstddef>
@@ -20,8 +20,6 @@ struct Value {
   std::vector<Value> array;
   std::vector<std::pair<std::string, Value>> object;
 
-  bool is_null() const { return type == Type::Null; }
-  bool is_bool() const { return type == Type::Bool; }
   bool is_number() const { return type == Type::Number; }
   bool is_string() const { return type == Type::String; }
   bool is_array() const { return type == Type::Array; }

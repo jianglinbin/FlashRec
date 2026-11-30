@@ -1,5 +1,7 @@
 #include "update/http_client.h"
 
+#include "app/str_util.h"
+
 #include <curl/curl.h>
 
 #include <algorithm>
@@ -92,14 +94,6 @@ bool ascii_iequal_prefix(std::string_view text, std::string_view prefix) {
   return true;
 }
 
-std::string_view trim(std::string_view s) {
-  while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r'))
-    s.remove_prefix(1);
-  while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r'))
-    s.remove_suffix(1);
-  return s;
-}
-
 bool parse_ll(std::string_view s, size_t* pos, long long* out) {
   size_t i = *pos;
   long long v = 0;
@@ -119,7 +113,7 @@ bool parse_ll(std::string_view s, size_t* pos, long long* out) {
 void parse_content_range(std::string_view line, HeaderState* out) {
   constexpr std::string_view kName = "content-range:";
   if (!ascii_iequal_prefix(line, kName)) return;
-  std::string_view v = trim(line.substr(kName.size()));
+  std::string_view v = trim_view(line.substr(kName.size()));
   constexpr std::string_view kUnit = "bytes ";
   if (!ascii_iequal_prefix(v, kUnit)) return;
   v.remove_prefix(kUnit.size());
@@ -304,6 +298,13 @@ bool authority_is_loopback(std::string_view authority) {
   return host == "127.0.0.1" || host == "localhost";
 }
 
+bool append_header(EasyRequest* item, const char* line) {
+  struct curl_slist* next = curl_slist_append(item->headers, line);
+  if (next == nullptr) return false;
+  item->headers = next;
+  return true;
+}
+
 bool prepare_easy(EasyRequest* item, const HttpRequest& request, const std::string& agent) {
   item->handle = curl_easy_init();
   if (item->handle == nullptr) return false;
@@ -346,17 +347,13 @@ bool prepare_easy(EasyRequest* item, const HttpRequest& request, const std::stri
 
   for (const std::string& line : request.headers) {
     if (line.empty()) continue;
-    struct curl_slist* next = curl_slist_append(item->headers, line.c_str());
-    if (next == nullptr) return false;
-    item->headers = next;
+    if (!append_header(item, line.c_str())) return false;
   }
   if (request.range_from >= 0) {
     char range[64];
     std::snprintf(range, sizeof(range), "Range: bytes=%lld-",
                   static_cast<long long>(request.range_from));
-    struct curl_slist* next = curl_slist_append(item->headers, range);
-    if (next == nullptr) return false;
-    item->headers = next;
+    if (!append_header(item, range)) return false;
   }
   if (item->headers != nullptr) curl_easy_setopt(h, CURLOPT_HTTPHEADER, item->headers);
   return true;
@@ -435,6 +432,13 @@ std::string default_agent() {
   return std::string("FlashRec/") + FLASHREC_VERSION + " updater";
 }
 
+// URL 被拒不外的两种原因（http_get / http_get_many 共用，d569）：
+// 显式 http:// = 降级被拒 → UnsupportedScheme；其余为非法 URL。
+HttpError rejected_url_error(const std::string& url) {
+  return url.rfind("http://", 0) == 0 ? HttpError::UnsupportedScheme : HttpError::InvalidUrl;
+}
+constexpr const char* kUrlRejectedText = "URL 不在允许范围（仅 HTTPS，测试可放行本机 HTTP）";
+
 }  // namespace
 
 const char* http_error_name(HttpError error) {
@@ -474,9 +478,8 @@ HttpResult http_get(const HttpRequest& request, const HttpCallbacks& callbacks,
                     const std::atomic<bool>* cancel) {
   HttpResult result;
   if (!is_allowed_update_url(request.url, request.allow_http_loopback)) {
-    result.error = request.url.rfind("http://", 0) == 0 ? HttpError::UnsupportedScheme
-                                                        : HttpError::InvalidUrl;
-    result.error_text = "URL 不在允许范围（仅 HTTPS，测试可放行本机 HTTP）";
+    result.error = rejected_url_error(request.url);
+    result.error_text = kUrlRejectedText;
     return result;
   }
 
@@ -534,10 +537,8 @@ std::vector<HttpResult> http_get_many(const std::vector<HttpRequest>& requests, 
   queued.reserve(count);
   for (size_t i = 0; i < count; ++i) {
     if (!is_allowed_update_url(requests[i].url, requests[i].allow_http_loopback)) {
-      results[i].error = requests[i].url.rfind("http://", 0) == 0
-                             ? HttpError::UnsupportedScheme
-                             : HttpError::InvalidUrl;
-      results[i].error_text = "URL 不在允许范围（仅 HTTPS，测试可放行本机 HTTP）";
+      results[i].error = rejected_url_error(requests[i].url);
+      results[i].error_text = kUrlRejectedText;
       continue;
     }
     auto item = std::make_unique<EasyRequest>();
@@ -582,48 +583,44 @@ std::vector<HttpResult> http_get_many(const std::vector<HttpRequest>& requests, 
   for (size_t k = 0; k < queued.size() && k < static_cast<size_t>(limit); ++k)
     add_item(queued[next++]);
 
+  // 在途请求统一收尾（取消 / multi 失败两条路径同构），未启动项统一标记（d569）。
+  auto finish_active = [&](bool cancelled) {
+    const auto now = std::chrono::steady_clock::now();
+    for (auto& [handle, index] : active) {
+      EasyRequest& item = *items[index];
+      const long long ms =
+          std::chrono::duration_cast<std::chrono::milliseconds>(now - item.started).count();
+      curl_multi_remove_handle(multi, handle);
+      if (cancelled) item.state.user_cancelled = true;
+      finalize_easy(&item, CURLE_ABORTED_BY_CALLBACK, ms, requests[index], &results[index]);
+      if (!cancelled) {
+        results[index].error = HttpError::Other;
+        results[index].error_text = "curl_multi_perform failed";
+      }
+      item.added = false;
+      ++done;
+    }
+    active.clear();
+  };
+  auto fail_pending = [&](HttpError error, const char* text) {
+    for (size_t k = next; k < queued.size(); ++k) {
+      results[queued[k]].error = error;
+      results[queued[k]].error_text = text;
+      ++done;
+    }
+  };
+
   while (done < queued.size()) {
     if (cancel != nullptr && cancel->load(std::memory_order_relaxed)) {
-      const auto now = std::chrono::steady_clock::now();
-      for (auto& [handle, index] : active) {
-        EasyRequest& item = *items[index];
-        item.state.user_cancelled = true;
-        const long long ms =
-            std::chrono::duration_cast<std::chrono::milliseconds>(now - item.started).count();
-        curl_multi_remove_handle(multi, handle);
-        finalize_easy(&item, CURLE_ABORTED_BY_CALLBACK, ms, requests[index], &results[index]);
-        item.added = false;
-        ++done;
-      }
-      active.clear();
-      for (size_t k = next; k < queued.size(); ++k) {
-        results[queued[k]].error = HttpError::Cancelled;
-        results[queued[k]].error_text = "cancelled";
-        ++done;
-      }
+      finish_active(true);
+      fail_pending(HttpError::Cancelled, "cancelled");
       break;
     }
 
     int running = 0;
     if (curl_multi_perform(multi, &running) != CURLM_OK) {
-      const auto now = std::chrono::steady_clock::now();
-      for (auto& [handle, index] : active) {
-        EasyRequest& item = *items[index];
-        const long long ms =
-            std::chrono::duration_cast<std::chrono::milliseconds>(now - item.started).count();
-        curl_multi_remove_handle(multi, handle);
-        finalize_easy(&item, CURLE_ABORTED_BY_CALLBACK, ms, requests[index], &results[index]);
-        results[index].error = HttpError::Other;
-        results[index].error_text = "curl_multi_perform failed";
-        item.added = false;
-        ++done;
-      }
-      active.clear();
-      for (size_t k = next; k < queued.size(); ++k) {
-        results[queued[k]].error = HttpError::Other;
-        results[queued[k]].error_text = "curl_multi_perform failed";
-        ++done;
-      }
+      finish_active(false);
+      fail_pending(HttpError::Other, "curl_multi_perform failed");
       break;
     }
 

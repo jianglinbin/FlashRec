@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.24)
 
 # 版本号是打包的唯一来源（deb 文件名 / CPack 元数据 / .desktop）；改版本先改这里，
 # 且必须与 ledger/INDEX.md 中状态为「进行中」的版本一致。
-project(FlashRec VERSION 0.6.10 LANGUAGES C CXX)
+project(FlashRec VERSION 0.7.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -20,6 +20,7 @@ option(FLASHREC_CONSOLE "控制台子系统（开发期常驻控制台；默认�
 
 list(APPEND CMAKE_MODULE_PATH ${CMAKE_CURRENT_SOURCE_DIR}/cmake)
 include(deps)
+include(gstreamer)
 
 set(FR_SOURCES
   src/main.cpp
@@ -29,17 +30,19 @@ set(FR_SOURCES
   src/app/i18n.cpp             # v0.6.2 d362：UI 文案多语言（zh-CN/en-US 内置表）
   src/app/log.cpp
   src/app/str_util.cpp
+src/app/color.cpp            # d562：全库唯一颜色解析（皮肤/主题共用）
   src/dmr/dmr_device.cpp
   src/dmr/gena.cpp
   src/dmr/soap_util.cpp
   src/app/render_loop.cpp
-  src/player/mpv_bridge.cpp
   src/player/player_controller.cpp
+  src/player/gst/gst_player.cpp      # GStreamer 后端（唯一播放实现，零 mpv）
+  src/platform/gst_gl_context.cpp    # 平台 GL 上下文接管（GstGL 共享上下文）
   src/player/thumb_preview.cpp
   src/player/url_probe.cpp
   # v0.6.4 自动更新核心（纯逻辑，便于单测；HTTP/服务线程后续里程碑接入）
   src/update/http_client.cpp
-  src/update/json_lite.cpp
+  src/app/json.cpp        # d562：全库唯一 JSON 解析器（更新报文 + 皮肤共用）
   src/update/release_info.cpp
   src/update/version.cpp
   src/update/endpoint_policy.cpp   # d457：直连/代理候选、吞吐排名、粘滞、健康冷却
@@ -56,6 +59,7 @@ set(FR_SOURCES
   src/ui/views/chrome.cpp
   src/ui/views/empty_state.cpp
   src/ui/views/player_view.cpp
+src/ui/views/visualizer.cpp  # d610：音频波纹六型绘制
   src/ui/views/update_dialog.cpp  # d460：自动更新弹窗（模态卡片）
   src/platform/gl_lock.cpp
   src/platform/console.cpp     # d163：运行时可申请控制台（--console）+ UTF-8 代码页
@@ -68,6 +72,7 @@ set(FR_SOURCES
   src/platform/single_instance.cpp
   src/platform/autostart.cpp  # 开机启动（d437）：Win Run 键 / Linux XDG autostart
   src/platform/window_glfw.cpp
+  src/platform/file_io.cpp   # d569：整文件读取唯一实现（config/皮肤/autostart/main 共用）
   src/platform/net_if.c   # 多网卡（d109）：接口枚举 / 按对端选本机 IP（也被 upnp_static 编译一份）
   src/platform/net_watch.cpp  # ★d510：网络变化被动监听（Win NotifyIpInterfaceChange / Linux netlink）
   third_party/nanovg/src/nanovg.c
@@ -110,7 +115,6 @@ target_include_directories(flashrec PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/src
   ${NANOVG_INCLUDE_DIR}
   ${GLAD_INCLUDE_DIR}
-  ${MPV_INCLUDE_DIR}
 )
 
 if (FR_HAVE_WL_MOVE)
@@ -162,8 +166,10 @@ target_link_libraries(flashrec PRIVATE
   spdlog::spdlog_header_only
   CURL::libcurl
   ${UPNP_LIBS}
-  ${MPV_LIBRARY}
+  fr_gst
 )
+# GStreamer 运行期部署（Windows：DLL + 插件白名单复制到产物旁；Linux 用系统包）
+fr_gst_deploy(flashrec)
 if (FR_AIRPLAY)
   # 链接顺序：flashrec ← cast/*.cpp ← uxplay_airplay ← OpenSSL::Crypto plist pthread
   target_link_libraries(flashrec PRIVATE uxplay_airplay)
@@ -186,11 +192,6 @@ else()
 endif()
 
 if (WIN32)
-  # mpv 运行库随 exe 走（Linux 用系统 libmpv2，无此步骤）
-  add_custom_command(TARGET flashrec POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${MPV_DLL} $<TARGET_FILE_DIR:flashrec>
-    COMMENT "copy libmpv-2.dll"
-  )
   if (FR_AIRPLAY)
     # OpenSSL/libplist DLL 清单由 cmake/uxplay.cmake 导出 —— 打包侧同一份清单。
     foreach (FR_DLL IN LISTS FR_AIRPLAY_DLLS)
@@ -229,18 +230,28 @@ endif()
 #   新增的 "<exe>/../share/flashrec/assets" 搜索位配对，dev 便携布局不受影响。
 if (WIN32)
   install(TARGETS flashrec RUNTIME DESTINATION .)
-  install(FILES ${MPV_DLL} DESTINATION .)
+  # pupnp 在 Windows 上用 pthreads4w，运行期要 pthreadVC3.dll（exe 的 import 表里有它，
+  # 漏了症状是双击无反应 / 0xC0000135）。开发树靠 build/ 里已有的副本，发布包必须显式装。
+  if (EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/pthreads4w/install/bin/pthreadVC3.dll")
+    install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/third_party/pthreads4w/install/bin/pthreadVC3.dll"
+            DESTINATION .)
+  elseif (EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/pthreads4w/install/lib/pthreadVC3.dll")
+    install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/third_party/pthreads4w/install/lib/pthreadVC3.dll"
+            DESTINATION .)
+  endif()
   if (FR_AIRPLAY)
     install(FILES ${FR_AIRPLAY_DLLS} DESTINATION .)  # libcrypto-3-x64.dll / plist-2.0.dll
   endif()
-  # 便携布局：exe + libmpv-2.dll + assets/ 同目录，解压即用（tools/package_windows.sh 直接
-  # 用这条规则出 ZIP，不手工罗列文件 —— 手工列表迟早和这里漂移）。
+  # 便携布局：exe + assets/ + GStreamer 运行期（依赖 dll 同目录、插件进
+  # lib/gstreamer-1.0/）同目录，解压即用（tools/package_windows.sh 直接用这条规则
+  # 出 ZIP，不手工罗列文件 —— 手工列表迟早和这里漂移）。
   # 与 UNIX 分支同样排除两样「不该进包」的东西：
   #   .gitkeep  —— 占位文件，只是噪音
   #   linux/    —— .desktop 模板，是 Linux 构建期的输入，Windows 包里无意义
   install(DIRECTORY assets/ DESTINATION assets
           PATTERN ".gitkeep" EXCLUDE
           PATTERN "linux" EXCLUDE)
+  fr_gst_install()
 elseif (UNIX AND NOT APPLE)
   install(TARGETS flashrec RUNTIME DESTINATION bin)
   # assets 路径与 src/platform/paths.cpp 的 "<exe>/../share/flashrec/assets" 搜索位配对。
@@ -267,7 +278,7 @@ if (FLASHREC_BUILD_TESTS)
     tests/update_tests.cpp
     src/app/config.cpp
     src/update/http_client.cpp
-    src/update/json_lite.cpp
+    src/app/json.cpp        # d562：全库唯一 JSON 解析器（更新报文 + 皮肤共用）
     src/update/release_info.cpp
     src/update/version.cpp
     src/update/endpoint_policy.cpp
@@ -277,6 +288,7 @@ if (FLASHREC_BUILD_TESTS)
     src/update/update_service.cpp
     src/platform/update_install.cpp
     src/platform/paths.cpp
+    src/platform/file_io.cpp   # d569：config.cpp 的整文件读取依赖
   )
   target_include_directories(update_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(update_tests PRIVATE spdlog::spdlog_header_only CURL::libcurl)

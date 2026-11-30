@@ -13,7 +13,10 @@
 
 option(FLASHREC_DEB_AUTO_SHLIBDEPS "用 dpkg-shlibdeps 自动推导 deb 运行时依赖" ON)
 set(FLASHREC_DEB_DEPENDS
-    "libmpv2, libx11-6, libxext6, libsystemd0, libc6, libstdc++6"
+    "libgstreamer1.0-0, libgstreamer-plugins-base1.0-0, libgstreamer-plugins-bad1.0-0, \
+libgstreamer-gl1.0-0, gstreamer1.0-plugins-base, gstreamer1.0-plugins-good, \
+gstreamer1.0-plugins-bad, gstreamer1.0-libav, gstreamer1.0-gl, \
+libx11-6, libxext6, libsystemd0, libc6, libstdc++6"
     CACHE STRING "手工 deb 依赖列表（仅 FLASHREC_DEB_AUTO_SHLIBDEPS=OFF 时生效）")
 
 # ---- 包元数据 ----
@@ -40,16 +43,20 @@ set(CPACK_DEBIAN_PACKAGE_HOMEPAGE "")
 set(CPACK_DEBIAN_PACKAGE_DESCRIPTION
 "FlashRec —— DLNA 投屏接收端（DMR）。
 
-接收手机 / 电脑经 DLNA(UPnP AV) 推送的音视频：内置 mpv 播放内核与
-无边框自绘 UI，托盘常驻；实现 AVTransport / RenderingControl /
-ConnectionManager 全套 SOAP action 与 GENA 事件订阅。
+接收手机 / 电脑经 DLNA(UPnP AV) 推送的音视频：GStreamer 播放内核
+（硬解 + GLMemory 零拷贝进自绘 UI）与无边框自绘 UI，托盘常驻；实现
+AVTransport / RenderingControl / ConnectionManager 全套 SOAP action
+与 GENA 事件订阅。
 ")
 
 # 中文字体是纯系统依赖（assets/fonts/ 里没有字体文件，见 src/platform/paths.cpp
 # 的 find_cjk_font）：装完机器上没有 CJK 字体时 UI 中文会全变方块，所以明写出来。
 # 用 Recommends 而非 Depends —— 缺字体程序仍能跑（只是英文/数字可读），
 # 不该因此拒绝安装。
-set(CPACK_DEBIAN_PACKAGE_RECOMMENDS "fonts-noto-cjk | fonts-wqy-microhei")
+set(CPACK_DEBIAN_PACKAGE_RECOMMENDS
+    "gstreamer1.0-plugins-base, gstreamer1.0-plugins-good, gstreamer1.0-plugins-bad, gstreamer1.0-libav, gstreamer1.0-gl, fonts-noto-cjk | fonts-wqy-microhei")
+# 插件是 dlopen 加载的，dpkg-shlibdeps 看不见它们 —— 所以除了 SHLIBDEPS 推出来的
+# 库依赖，插件包必须在 Recommends 里显式列出（缺了症状是运行期 "缺少元素 xxx"）。
 
 # 不再写 postinst 去跑 update-desktop-database / gtk-update-icon-cache：
 # Debian/Ubuntu 的 dpkg trigger（desktop-file-utils、gtk-update-icon-cache）

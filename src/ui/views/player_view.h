@@ -14,6 +14,7 @@ namespace fr {
 
 struct Theme;
 struct PlaybackSnapshot;
+struct Geom;
 
 struct ViewInput {
   float mx = 0, my = 0;          // 鼠标（客户区坐标，原点左上）
@@ -71,6 +72,9 @@ struct ViewInput {
   // ""=取不到不画不猜；"no"=软解；其余=硬解 + 后端名。同 sw_video：渲染线程本地
   // 真值，不入 input_changed 同步；定长缓冲保住 ViewInput 的平凡可复制约束。
   char hwdec[32] = {};
+  // d624：本会话是否纯音频（有音轨无视频轨）—— 决定来源徽章写「AirPlay 音频」还是
+  //   「AirPlay 投屏」。真值来自播放侧 caps()，渲染线程 2Hz 轮询后带入。
+  bool audio_only = false;
   // v0.6.4 d460：更新弹窗（主线程写、渲染线程只读；prompt=true 时最高模态）
   UpdateUi update;
 };
@@ -90,6 +94,7 @@ struct ViewCallbacks {
 
 void draw_player_view(NVGcontext* vg, const Theme& t, float w, float h,
                       const PlaybackSnapshot& snap, ViewInput& in, ViewCallbacks& cb,
-                      int thumb_img = 0, const DmgRect* clip = nullptr);
+                      int thumb_img = 0, const DmgRect* clip = nullptr,
+                      const Geom* precomputed = nullptr);
 
 }  // namespace fr

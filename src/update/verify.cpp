@@ -148,6 +148,15 @@ std::string sha256_hex(std::string_view data) {
   return hasher.finish_hex();
 }
 
+bool is_sha256_hex(std::string_view s) {
+  if (s.size() != 64) return false;
+  for (const char c : s) {
+    const bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+    if (!ok) return false;
+  }
+  return true;
+}
+
 bool sha256_file(const std::string& path, std::string* hex, std::string* error) {
   std::ifstream file(path, std::ios::binary);
   if (!file) {

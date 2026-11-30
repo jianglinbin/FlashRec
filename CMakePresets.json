@@ -4,12 +4,24 @@
   "configurePresets": [
     {
       "name": "win-msvc",
-      "displayName": "Windows x64 MSVC + Ninja",
+      "displayName": "Windows x64 MSVC + Ninja（DMR，无 AirPlay）",
       "generator": "Ninja",
       "binaryDir": "${sourceDir}/build",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
         "FLASHREC_CONSOLE": "OFF"
+      },
+      "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Windows" }
+    },
+    {
+      "name": "win-msvc-airplay",
+      "displayName": "Windows x64 MSVC + Ninja（FR_AIRPLAY=ON，真机联调用）",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build-ap",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "FLASHREC_CONSOLE": "OFF",
+        "FR_AIRPLAY": "ON"
       },
       "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Windows" }
     },
@@ -24,6 +36,7 @@
   ],
   "buildPresets": [
     { "name": "win-msvc", "configurePreset": "win-msvc" },
+    { "name": "win-msvc-airplay", "configurePreset": "win-msvc-airplay" },
     { "name": "linux-gcc", "configurePreset": "linux-gcc" }
   ]
 }

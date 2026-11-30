@@ -80,6 +80,10 @@ struct Config {
   // d425：画面填充模式（player.fit_mode，FIT_MODE_PLAN.md）——0 自动 / 1 铺满 /
   // 2 完整画面 / 3 拉伸。与协议、皮肤无关的持久偏好，不随会话重置；坏值回 0 自动。
   int player_fit_mode = 0;
+  // d610：音频波纹类型（player.visualizer）——0 关 / 1 环形脉冲 / 2 频谱柱 / 3 呼吸圆 /
+  // 4 点阵律动 / 5 网格涟漪 / 6 舞台光晕。默认 2 = 频谱柱（d612；d609：没有画面时默认要有反馈，
+  // 默认值不是"关"；"未设置"与用户显式选"关"是两种状态）。
+  int player_visualizer = 2;
 
   // v0.6.4 d448–d454：自动更新（update 组）
   UpdateConfig update;

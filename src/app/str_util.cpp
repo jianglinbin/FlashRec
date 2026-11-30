@@ -35,26 +35,49 @@ double parse_hms_seconds(const std::string& s) {
   return -1.0;
 }
 
-std::string format_hms_seconds(double sec) {
+namespace {
+
+// 秒数 → 时分秒三段（四舍五入到秒；负数按 0）。format_hms_* 的唯一实现。
+struct HmsParts {
+  int h, m, s;
+};
+
+HmsParts split_hms(double sec) {
   if (sec < 0) sec = 0;
-  long long total = static_cast<long long>(sec + 0.5);
-  int h = static_cast<int>(total / 3600);
-  int m = static_cast<int>((total % 3600) / 60);
-  int s = static_cast<int>(total % 60);
+  const long long total = static_cast<long long>(sec + 0.5);
+  return HmsParts{static_cast<int>(total / 3600), static_cast<int>((total % 3600) / 60),
+                  static_cast<int>(total % 60)};
+}
+
+void format_hms_into(char* buf, std::size_t n, double sec, bool padded) {
+  const HmsParts p = split_hms(sec);
+  snprintf(buf, n, padded ? "%02d:%02d:%02d" : "%d:%02d:%02d", p.h, p.m, p.s);
+}
+
+}  // namespace
+
+std::string format_hms_seconds(double sec) {
   char buf[32];
-  snprintf(buf, sizeof(buf), "%d:%02d:%02d", h, m, s);
+  format_hms_into(buf, sizeof(buf), sec, false);
   return buf;
 }
 
 std::string format_hms_padded(double sec) {
-  if (sec < 0) sec = 0;
-  long long total = static_cast<long long>(sec + 0.5);
-  int h = static_cast<int>(total / 3600);
-  int m = static_cast<int>((total % 3600) / 60);
-  int s = static_cast<int>(total % 60);
   char buf[32];
-  snprintf(buf, sizeof(buf), "%02d:%02d:%02d", h, m, s);
+  format_hms_into(buf, sizeof(buf), sec, true);
   return buf;
+}
+
+const char* format_hms_to(char (&buf)[32], double sec) {
+  format_hms_into(buf, sizeof(buf), sec, false);
+  return buf;
+}
+
+void copy_truncated(char* dst, std::size_t cap, std::string_view src) {
+  if (dst == nullptr || cap == 0) return;
+  const std::size_t n = src.size() < cap - 1 ? src.size() : cap - 1;
+  if (n > 0) std::memcpy(dst, src.data(), n);
+  dst[n] = '\0';
 }
 
 std::string format_speed(double s) {
@@ -83,33 +106,59 @@ double uri_start_fragment(const std::string& uri) {
   return parse_hms_seconds(frag);
 }
 
-std::string unwrap_cdata(const std::string& s) {
-  auto trim = [](std::string v) {
-    size_t b = v.find_first_not_of(" \t\r\n");
-    if (b == std::string::npos) return std::string();
-    size_t e = v.find_last_not_of(" \t\r\n");
-    return v.substr(b, e - b + 1);
-  };
-  std::string t = trim(s);
-  if (t.rfind("<![CDATA[", 0) == 0 && t.size() > 12 && t.compare(t.size() - 3, 3, "]]>") == 0)
-    return trim(t.substr(9, t.size() - 12));
-  return t;
+std::string_view trim_view(std::string_view s) {
+  while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r' ||
+                        s.front() == '\n'))
+    s.remove_prefix(1);
+  while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r' ||
+                        s.back() == '\n'))
+    s.remove_suffix(1);
+  return s;
 }
 
-std::string xml_unescape(const std::string& s) {
+std::string trim_copy(std::string_view s) { return std::string(trim_view(s)); }
+
+std::string to_lower_ascii(std::string_view s) {
+  std::string out(s);
+  for (char& c : out)
+    if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+  return out;
+}
+
+std::string unwrap_cdata(const std::string& s) {
+  const std::string_view t = trim_view(s);
+  if (t.rfind("<![CDATA[", 0) == 0 && t.size() > 12 && t.compare(t.size() - 3, 3, "]]>") == 0)
+    return std::string(trim_view(t.substr(9, t.size() - 12)));
+  return std::string(t);
+}
+
+std::string xml_unescape(std::string_view s) {
   std::string out;
   out.reserve(s.size());
   for (size_t i = 0; i < s.size(); ++i) {
-    if (s[i] == '&') {
-      if (s.compare(i, 5, "&amp;") == 0) { out += '&'; i += 4; }
-      else if (s.compare(i, 4, "&lt;") == 0) { out += '<'; i += 3; }
-      else if (s.compare(i, 4, "&gt;") == 0) { out += '>'; i += 3; }
-      else if (s.compare(i, 6, "&quot;") == 0) { out += '"'; i += 5; }
-      else if (s.compare(i, 6, "&apos;") == 0) { out += '\''; i += 5; }
-      else out += '&';
-    } else {
-      out += s[i];
+    if (s[i] != '&') {
+      out.push_back(s[i]);
+      continue;
     }
+    const size_t semi = s.find(';', i + 1);
+    if (semi == std::string_view::npos || semi - i > 10) {  // 非实体/超长：原样
+      out.push_back('&');
+      continue;
+    }
+    const std::string_view ent = s.substr(i + 1, semi - i - 1);
+    if (ent == "amp")
+      out.push_back('&');
+    else if (ent == "lt")
+      out.push_back('<');
+    else if (ent == "gt")
+      out.push_back('>');
+    else if (ent == "quot")
+      out.push_back('"');
+    else if (ent == "apos" || ent == "#39")
+      out.push_back('\'');
+    else
+      out.append(s.substr(i, semi - i + 1));  // 未知实体原样保留（不吞字符）
+    i = semi;
   }
   return out;
 }

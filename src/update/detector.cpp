@@ -7,7 +7,8 @@
 #include <utility>
 
 #include "app/log.h"
-#include "update/json_lite.h"
+#include "app/json.h"
+#include "app/time_util.h"
 #include "update/version.h"
 
 namespace fr::update {
@@ -18,11 +19,7 @@ struct RaceItem {
   HttpResult http;
 };
 
-long long steady_now_sec() {
-  return std::chrono::duration_cast<std::chrono::seconds>(
-             std::chrono::steady_clock::now().time_since_epoch())
-      .count();
-}
+long long steady_now_sec() { return static_cast<long long>(mono_now()); }
 
 std::vector<RaceItem> run_race(const std::vector<Endpoint>& endpoints,
                                const std::string& upstream_url,

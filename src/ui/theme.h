@@ -5,6 +5,8 @@
 
 #include <nanovg.h>
 
+#include "app/color.h"
+
 namespace fr {
 
 struct Theme {
@@ -198,6 +200,30 @@ struct Theme {
     float promptMaxW = 640;      // 横幅最大宽（URL 过长 → 截断）
     double promptHoldSec = 10.0; // 停留时长（此后淡出，可算静止边界——归因/限帧安全）
     double promptFadeSec = 0.3;  // 淡入/淡出时长
+
+    // —— d610 音频波纹（音频会话舞台可视化）——
+    // 几何/时序 token 只在这里；颜色复用既有 played（主）/ subText（辅），随皮肤自适应。
+    float vizRingWidth = 2.0f;       // 环形脉冲线宽
+    int vizRingCount = 4;            // 环形脉冲外圈数量
+    float vizBarWidth = 6.0f;        // 频谱柱标称宽（实际按窗口宽度换算）
+    float vizBarGap = 5.0f;          // 频谱柱间距
+    float vizBarRadius = 3.0f;       // 频谱柱圆角
+    // d613：柱频谱对窗口宽度敏感 —— 柱数按可用宽度与目标柱距自适应（含上下限）
+    float vizBarPitch = 13.0f;       // 目标柱距（相邻柱中心距，px）
+    int vizBarMinCount = 16;         // 最少柱数（窄窗）
+    int vizBarMaxCount = 64;         // 最多柱数（宽窗/全屏）
+    float vizPulseScaleMax = 1.15f;  // 呼吸圆最大缩放
+    float vizDotRadius = 3.0f;       // 点阵点半径
+    float vizDotGap = 26.0f;         // 点阵间距
+    int vizDotRows = 3;              // 点阵行数
+    float vizRippleSpacing = 56.0f;  // 网格涟漪格距
+    float vizRippleAmp = 14.0f;      // 网格涟漪最大位移
+    float vizGlowRadiusMax = 0.42f;  // 舞台光晕最大半径（占舞台短边比例）
+    float vizOpacityMax = 0.85f;     // 整体透明度上限
+    float vizAttackMs = 40.0f;       // 包络攻击时间常数
+    float vizReleaseMs = 200.0f;     // 包络释放时间常数
+    float vizCrossfadeMs = 200.0f;   // 切换类型的交叉淡入
+    float vizIdleFlat = 0.005f;      // 静音判定阈值（peak 低于此 → 静态基线）
   } layout;
 
   // —— 皮肤表 ——
@@ -210,5 +236,8 @@ struct Theme {
 
 // "#rrggbb" / "rgba(r,g,b,a)" → NVGcolor；解析失败返回品红（肉眼可查）
 NVGcolor parse_color(const char* s);
+
+// color::Rgba（0-255 + alpha 0-1）→ NVGcolor（0-1）。主题解析 / 皮肤加载唯一转换点。
+NVGcolor to_nvg_color(const color::Rgba& c);
 
 }  // namespace fr

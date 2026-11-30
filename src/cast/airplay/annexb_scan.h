@@ -47,37 +47,6 @@ inline unsigned annexb_scan(const uint8_t* d, size_t n, bool hevc) {
   return flags;
 }
 
-// 抽取 AU 中的参数集 NAL（各带 4 字节起始码 00 00 00 01，Annex-B）。
-// 无参数集时返回空 vector。
-inline std::vector<uint8_t> annexb_extract_params(const uint8_t* d, size_t n, bool hevc) {
-  std::vector<uint8_t> out;
-  static const uint8_t sc[4] = {0, 0, 0, 1};
-  size_t i = 0;
-  while (i + 2 < n) {
-    if (d[i] != 0 || d[i + 1] != 0 || d[i + 2] != 1) {
-      i++;
-      continue;
-    }
-    const size_t nal = i + 3;
-    if (nal >= n) break;
-    const int t = hevc ? ((d[nal] >> 1) & 0x3f) : (d[nal] & 0x1f);
-    const bool param = hevc ? (t == 32 || t == 33 || t == 34) : (t == 7 || t == 8);
-    // 找下一个起始码（NAL 结束边界；4 字节码的前导 00 不属于本 NAL）
-    size_t j = nal;
-    while (j + 2 < n) {
-      if (d[j] == 0 && d[j + 1] == 0 && d[j + 2] == 1) break;
-      j++;
-    }
-    size_t end = (j + 2 < n) ? j : n;
-    while (end > nal && d[end - 1] == 0) end--;  // 去掉尾随 0（属于下一起始码）
-    if (param && end > nal) {
-      out.insert(out.end(), sc, sc + 4);
-      out.insert(out.end(), d + nal, d + end);
-    }
-    i = nal;
-  }
-  return out;
-}
 
 }  // namespace fr::cast
 

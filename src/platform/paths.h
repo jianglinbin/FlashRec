@@ -16,6 +16,11 @@ long long free_disk_bytes(const std::string& path);
 // 可执行文件旁的 assets/；开发树回退到源码根 assets/
 std::string asset_dir();
 std::string asset_file(const std::string& rel);
+// GStreamer 插件目录（Windows 便携布局 <exe>/lib/gstreamer-1.0；Linux 返回空 = 用系统)  
+std::string gst_plugin_dir();
+// GIO 模块目录（Windows 便携布局 <exe>/lib/gio/modules）：TLS 后端 gioopenssl.dll
+// 就在这里。缺了它 souphttpsrc 无法处理任何 https URL（DLNA 手机端常见投 https 源）。
+std::string gst_gio_module_dir();
 // 系统中文字体（无则返回空串，UI 退化为默认字体）
 std::string find_cjk_font();
 // 系统界面语言（v0.6.2 d362 i18n auto 探测；返回 "zh-CN" / "en-US"——

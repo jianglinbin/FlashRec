@@ -118,6 +118,19 @@ void chapter_ticks(NVGcontext* vg, const Theme& t, float x, float cy, float w,
 void volume_bar(NVGcontext* vg, const Theme& t, float cx, float cy, float w, float percent,
                 float knob_r, bool muted);
 
+// 文本宽度（带 thread_local 小缓存）：同一文本+字号在连续帧内只做一次 nvgTextBounds。
+// 命中率最高的场景：时间串（每秒变一次）、"--:--" 占位、徽章行（2Hz 变一次）。
+float text_width_cached(NVGcontext* vg, float font, const char* s);
+
+// —— 菜单行（右键菜单 / 皮肤菜单 / 倍速菜单共用，d562）——
+// 悬停底：左右各内缩 4px、圆角 badgeRadius
+void menu_row_hover(NVGcontext* vg, const Theme& t, float x, float y, float w, float h);
+// 勾选标记：两段线段手绘（不依赖字体字形），x0 为左端起点、cy 为行中心
+void menu_check(NVGcontext* vg, float x0, float cy, NVGcolor col);
+
+// 全屏压暗遮罩（帮助面板 / 更新弹窗共用；d569 收敛：此前两处各写 6 行同构代码）
+void draw_scrim(NVGcontext* vg, float w, float h);
+
 // —— 图标（中心点定位；尺寸按 Theme 布局常量）——
 void icon_play(NVGcontext* vg, float cx, float cy, float h, NVGcolor c);
 void icon_pause(NVGcontext* vg, float cx, float cy, float h, NVGcolor c);

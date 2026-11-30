@@ -33,7 +33,26 @@ if (WIN32)
       "先执行: bash tools/fetch_deps.sh")
   endif()
   list(PREPEND CMAKE_PREFIX_PATH ${FR_VCPKG_PREFIX})
-  find_package(OpenSSL REQUIRED)
+  # ★OpenSSL 来源二选一（d552）：vcpkg 有就用 vcpkg；没有则复用 GStreamer SDK 自带的
+  #   OpenSSL 3.5（SDK 的 include/openssl + lib/crypto.lib + bin/libcrypto-3-x64.dll 齐全），
+  #   省掉一次十几分钟的 openssl 编译。运行期 DLL 由 CMakeLists 的 gst 部署一并拷进包。
+  if (EXISTS ${FR_VCPKG_PREFIX}/include/openssl/ssl.h)
+    find_package(OpenSSL REQUIRED)
+    set(FR_OPENSSL_DLL ${FR_VCPKG_PREFIX}/bin/libcrypto-3-x64.dll)
+  elseif (GST_ROOT AND EXISTS ${GST_ROOT}/include/openssl/ssl.h AND EXISTS ${GST_ROOT}/lib/crypto.lib)
+    message(STATUS "[airplay] OpenSSL 复用 GStreamer SDK：${GST_ROOT}")
+    set(OPENSSL_INCLUDE_DIR ${GST_ROOT}/include)
+    set(OPENSSL_VERSION "3.5（GStreamer SDK 内置）")
+    add_library(OpenSSL::Crypto UNKNOWN IMPORTED)
+    set_target_properties(OpenSSL::Crypto PROPERTIES
+      IMPORTED_LOCATION "${GST_ROOT}/lib/crypto.lib"
+      INTERFACE_INCLUDE_DIRECTORIES "${GST_ROOT}/include")
+    set(FR_OPENSSL_DLL ${GST_ROOT}/bin/libcrypto-3-x64.dll)
+  else()
+    message(FATAL_ERROR
+      "找不到 OpenSSL：既无 vcpkg 前缀（${FR_VCPKG_PREFIX}/include/openssl），"
+      "也没有可复用的 GStreamer SDK（-DGST_ROOT=<...>/msvc_x86_64）")
+  endif()
   find_path(PLIST_INCLUDE_DIR NAMES plist/plist.h HINTS ${FR_VCPKG_PREFIX}/include NO_DEFAULT_PATH)
   find_library(PLIST_LIBRARY NAMES plist-2.0 plist HINTS ${FR_VCPKG_PREFIX}/lib NO_DEFAULT_PATH)
   # pthread：UxPlay 的 lib/threads.h 无条件 #include <pthread.h>（"Always use pthread
@@ -43,12 +62,12 @@ if (WIN32)
   #   pthread_win32_process_attach_np()，且必须与宿主 CRT 完全匹配（本项目 /MD，
   #   该静态库是别的配置编的 → 一调 pthread_create 就崩在库内部）。DLL 版自带
   #   DllMain 初始化，代价只是发布包多带一个 47KB 的 dll。
-  find_library(FR_PTHREAD_LIBRARY NAMES pthreadC3 libpthreadC3s
+  find_library(FR_PTHREAD_LIBRARY NAMES pthreadVC3 pthreadC3 libpthreadC3s
     HINTS ${FR_PTHREADS4W}/lib NO_DEFAULT_PATH)
   find_path(FR_PTHREAD_INCLUDE_DIR NAMES pthread.h
     HINTS ${FR_PTHREADS4W}/include/pthread ${FR_PTHREADS4W}/include NO_DEFAULT_PATH)
-  find_file(FR_PTHREAD_DLL NAMES pthreadC3.dll HINTS ${FR_PTHREADS4W}/lib ${FR_PTHREADS4W}/bin
-    NO_DEFAULT_PATH)
+  find_file(FR_PTHREAD_DLL NAMES pthreadVC3.dll pthreadC3.dll
+    HINTS ${FR_PTHREADS4W}/lib ${FR_PTHREADS4W}/bin NO_DEFAULT_PATH)
   if (NOT FR_PTHREAD_LIBRARY OR NOT FR_PTHREAD_INCLUDE_DIR)
     message(FATAL_ERROR "缺 third_party/pthreads4w/install（pthread.h + lib）—— 先执行: bash tools/fetch_deps.sh")
   endif()
@@ -284,15 +303,12 @@ set(FR_AIRPLAY_SOURCES
   src/cast/cast_contract.h
   src/cast/airplay/airplay_source.cpp
   src/cast/airplay/airplay_stream.cpp
-  src/cast/airplay/audio_wrap.cpp
   src/cast/airplay/client_registry.cpp
-  src/cast/airplay/ts_muxer.cpp
-  src/platform/stream_local.c
 )
 if (WIN32)
   # 打包自检用（tools/package_windows.sh 会比对这些文件是否进了 ZIP/Inno）
   set(FR_AIRPLAY_DLLS
-    ${FR_VCPKG_PREFIX}/bin/libcrypto-3-x64.dll
+    ${FR_OPENSSL_DLL}
     ${FR_VCPKG_PREFIX}/bin/plist-2.0.dll
   )
   if (FR_PTHREAD_DLL)
@@ -307,10 +323,13 @@ if (MSVC)
   #   极易误判成"程序没起来"。官方配套文件 applink.c 必须编进 exe（它自带
   #   __declspec(dllexport)，链接器不会把它优化掉）。
   #   从 vcpkg 的源码树取（构建期复制到 build/，不进 src/ —— 规则 8 第三方只读）。
-  file(GLOB FR_APPLINK_SRC ${FR_ROOT}/third_party/vcpkg/buildtrees/openssl/src/*/ms/applink.c)
+  file(GLOB FR_APPLINK_SRC
+    ${FR_ROOT}/third_party/vcpkg/buildtrees/openssl/src/*/ms/applink.c
+    ${FR_ROOT}/third_party/vcpkg/buildtrees/openssl/src/*/ms/applink.c.in
+    ${FR_ROOT}/third_party/openssl-applink/applink.c)
   if (NOT FR_APPLINK_SRC)
     message(FATAL_ERROR
-      "缺 openssl 的 ms/applink.c（vcpkg 源码树）— 重新执行: bash tools/fetch_deps.sh")
+      "缺 openssl 的 ms/applink.c（vcpkg 源码树或 third_party/openssl-applink）")
   endif()
   list(GET FR_APPLINK_SRC 0 FR_APPLINK_SRC)
   file(COPY ${FR_APPLINK_SRC} DESTINATION ${FR_AIRPLAY_SHIM})

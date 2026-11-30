@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <cstring>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -34,10 +35,11 @@ constexpr int kMaxAgeSec = 900;  // SPEC §5.4：ALIVE 按 max-age/2 自动重�
 // 服务类型 / ID → 简称（日志与 LastChange 用）
 const char* service_short(const char* service_id) {
   if (!service_id) return "?";
-  std::string s = service_id;
-  if (s.find("AVTransport") != std::string::npos) return "AVT";
-  if (s.find("RenderingControl") != std::string::npos) return "RCS";
-  if (s.find("ConnectionManager") != std::string::npos) return "CM";
+  // d569：入参 const char* 直接切 string_view，免去每个 SOAP 动作一次临时 string。
+  const std::string_view s(service_id);
+  if (s.find("AVTransport") != std::string_view::npos) return "AVT";
+  if (s.find("RenderingControl") != std::string_view::npos) return "RCS";
+  if (s.find("ConnectionManager") != std::string_view::npos) return "CM";
   return "?";
 }
 
@@ -331,11 +333,11 @@ int DmrDevice::on_action(void* req) {
 
   PlaybackSnapshot snap = bus_.snapshot();
   SoapResult r;
-  if (svc == std::string("AVT")) {
+  if (std::strcmp(svc, "AVT") == 0) {
     r = handle_avtransport(act, args, snap, cfg_, bus_, req_id);
-  } else if (svc == std::string("RCS")) {
+  } else if (std::strcmp(svc, "RCS") == 0) {
     r = handle_rendering_control(act, args, snap, cfg_, bus_, rc_display_, req_id);
-  } else if (svc == std::string("CM")) {
+  } else if (std::strcmp(svc, "CM") == 0) {
     r = handle_connection_manager(act, args, snap, cfg_, bus_, req_id);
   } else {
     r.ok = false;
@@ -369,9 +371,9 @@ int DmrDevice::on_action(void* req) {
     UpnpActionRequest_strcpy_ErrStr(er, "Cannot create response document");
     return UPNP_E_SUCCESS;
   }
-  const char* svc_type = svc == std::string("AVT")   ? kAvtType
-                         : svc == std::string("RCS") ? kRcsType
-                                                     : kCmnType;
+  const char* svc_type = std::strcmp(svc, "AVT") == 0   ? kAvtType
+                         : std::strcmp(svc, "RCS") == 0 ? kRcsType
+                                                        : kCmnType;
   // ★d130 元素名必须带 u: 前缀：只设 xmlns:u 而不用在元素名上，元素就落在**空命名空间**，
   // 只比标签名的解析器照常命中，但 namespace-aware 解析器（Go/.NET/JAXB/lxml）查
   // {serviceType}ActionResponse 必然取不到 ⇒ HTTP 200、值全对、控制点 UI 却零反馈。
@@ -407,7 +409,7 @@ int DmrDevice::on_subscription(void* req) {
   // SourceProtocolInfo / SinkProtocolInfo / CurrentConnectionIDs（CM:1 事件模型不是 LastChange），
   // 原实现让 CM 也走 AVT 的 LastChange ⇒ 变量名对不上，AcceptSubscription 直接失败，
   // 订阅型控制点会认为"设备未连接"。
-  if (short_name == std::string("CM")) {
+  if (std::strcmp(short_name, "CM") == 0) {
     const std::string sink = cfg_.sink_protocol_info();
     const char* names[3] = {"SourceProtocolInfo", "SinkProtocolInfo", "CurrentConnectionIDs"};
     const char* values[3] = {"", sink.c_str(), "0"};
@@ -416,8 +418,8 @@ int DmrDevice::on_subscription(void* req) {
     if (rc != UPNP_E_SUCCESS) FR_LOG_WARN("[GENA] AcceptSubscription rc={} CM", rc);
     return UPNP_E_SUCCESS;
   }
-  std::string initial = short_name == std::string("RCS") ? lastchange_rc_full(snap)
-                                                         : lastchange_avt_full(snap);
+  std::string initial = std::strcmp(short_name, "RCS") == 0 ? lastchange_rc_full(snap)
+                                                            : lastchange_avt_full(snap);
   std::string escaped = xml_escape(initial);  // propertyset <val> 原样内嵌 → 转义一次
   const char* names[1] = {"LastChange"};
   const char* values[1] = {escaped.c_str()};

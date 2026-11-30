@@ -1,5 +1,5 @@
 #pragma once
-// 渲染线程：独占 GL 上下文，跑完整的「mpv → FBO → nanovg → swap」渲染链。
+// 渲染线程：独占 GL 上下文，跑完整的「GstGL 帧 → 纹理/FBO → nanovg → swap」渲染链。
 //
 // 为什么需要它（详见 ledger d15）：Windows 在用户拖拽窗口边缘时进入系统模态循环，
 // 该循环由 DefWindowProc 内部的消息泵驱动，**glfwPollEvents/glfwWaitEvents 不会返回**
@@ -28,6 +28,8 @@
 #include "ui/nanovg_gl_impl.h"
 #include "ui/regions.h"  // d59：UiRegions（归因差集基准）
 #include "ui/views/chrome.h"  // d438：CtxAction（子菜单父条目身份）
+#include "ui/views/visualizer.h"  // d610：音频波纹绘制
+#include "player/player_backend.h"  // VideoFrame / VideoGeometry（合成器直接消费）
 
 struct NVGcontext;
 
@@ -81,7 +83,7 @@ class RenderLoop {
   ~RenderLoop();
 
   // 启动渲染线程。调用前主线程须已 release_context()（GL 上下文交出来）。
-  // mpv 的 render context 在本函数内、渲染线程中初始化（它需要 current 的 GL 上下文）。
+  // GstGL 的 wrapped 上下文在本函数内、渲染线程中创建（它需要 current 的 GL 上下文）。
   bool start();
 
   // 请求停止并 join。必须在销毁窗口之前调用（否则 GL 调用会打到已销毁的窗口）。
@@ -99,9 +101,6 @@ class RenderLoop {
   //（模态循环、DPI 变化、遮挡恢复等）意味着窗口表面可能已失效，局部补画无据可依
   // → 归因表按"整窗"处理（damage add_all），与 set_pip 等强制置位同路。
   void request_full_repaint();
-
-  // mpv 渲染是否就绪（供主线程判断投屏能否出画面）
-  bool render_ready() const { return render_ready_.load(std::memory_order_acquire); }
 
   // 画中画态：由主线程设置（渲染线程读，决定画什么）
   void set_pip(bool on) { pip_mode_ = on; force_dirty_.store(true, std::memory_order_release); }
@@ -161,6 +160,14 @@ class RenderLoop {
     force_dirty_.store(true, std::memory_order_release);
   }
   std::atomic<int> fit_mode_{0};  // 0 自动 / 1 铺满 / 2 完整画面 / 3 拉伸（player FitMode 同表）
+  // d610：音频波纹类型镜像（菜单勾选态）。真值 = settings.json player.visualizer；
+  // 0 关 / 1..6 六型，默认 1 环形脉冲（d609：没有画面时默认要有反馈）。
+  void set_visualizer(int m) {
+    visualizer_.store(m, std::memory_order_release);
+    force_dirty_.store(true, std::memory_order_release);
+  }
+  std::atomic<int> visualizer_{2};
+  ui::Visualizer viz_;  // 渲染线程独占：包络平滑/相位/交叉淡入
   // v0.6.1 d350：Ctrl+左键拖拽 = 画面平移进行中（主线程手势状态广播）。
   // 渲染线程据此冻结舞台三态机/单击消歧（拖拽期间点击不得误判成播放/暂停）。
   // d440：主线程写 / 渲染线程读 → 原子量。
@@ -239,6 +246,8 @@ class RenderLoop {
   void run();                          // 渲染线程主体
   bool init_gl_resources();            // 在渲染线程内初始化 GL 相关资源
   void frame(double now);              // 单帧渲染
+  // d569：媒体徽章 r2/r3 文本重建（数据 2Hz / 语言切换 / 开关打开时调用）
+  void rebuild_info_rows();
   // —— d94：渲染线程的等待（自有条件变量，绝不触碰 GLFW/Wayland）——
   // 为什么不能用 glfwWaitEventsTimeout：GLFW 在 Wayland 下的等待实现（wl_window.c
   // handleEvents）会 prepare_read + 读 fd + **dispatch 默认队列**，而默认队列正是
@@ -270,7 +279,6 @@ class RenderLoop {
   std::thread thread_;
   std::atomic<bool> quit_{false};
   std::atomic<bool> quit_done_{false};  // ★d523：run() 末尾置位（含 init 失败早退），stop() 限时 join 的完成信号
-  std::atomic<bool> render_ready_{false};
 
   // —— 主线程设置、渲染线程读（简单原子/单写者，够用）——
   std::atomic<bool> pip_mode_{false};
@@ -285,19 +293,43 @@ class RenderLoop {
   // 被依赖（区域重绘此前依赖"back 保留上一帧"，GL 规范未定义、驱动 flip 轮转
   // 下残留可能是旧帧 → 实测偶发闪烁：按钮切换/拖窗）。内容自持，跨平台确定。
   Framebuffer app_fbo_;
-  int pic_img_ = 0;          // mpv FBO 纹理的 nanovg 图像句柄
-  unsigned pic_tex_ = 0;     // 注册时的 GL 纹理名（变化则重注册）
-  // 注册时的**内容尺寸**。必须与 nvgImagePattern 的 w/h 一致：
+  // —— GStreamer 出帧纹理 → nanovg 图像句柄缓存 ——
+  // GstGL 的 appsink 帧来自**纹理池**（实测 2 张轮转：tex=8/11 交替），不是单张
+  // 稳定纹理。若每帧「删旧建新」，nanovg 每帧重建纹理包装，日志刷屏且白搭开销。
+  // 这里按 (纹理名, 宽, 高) 缓存最多 kPicSlots 个句柄，命中即复用；槽满了才淘汰。
+  static constexpr int kPicSlots = 4;
+  struct PicSlot {
+    unsigned tex = 0;
+    int img = 0;
+    int w = 0;
+    int h = 0;
+  };
+  PicSlot pic_slots_[kPicSlots];
+  int pic_next_ = 0;        // 下一个待淘汰槽
+  int pic_img_ = 0;         // 本帧解析出的 nanovg 图像句柄（绘制用）
+  unsigned pic_tex_ = 0;    // 本帧纹理名
+  // 本帧纹理的**内容尺寸**。必须与 nvgImagePattern 的 w/h 一致：
   // nvgImagePattern 的 w/h 是"把纹理的哪个区域映射到目标矩形"，给容量
-  // （alloc_width/height，含 64px padding + 1.25× 冗余）会把未渲染的空白边
-  // 一起映射进来，画面被压缩/偏移、底栏被顶出视野（"窗口烂掉"）。
+  // （alloc_width/height，含 padding 冗余）会把未渲染的空白边一起映射进来，
+  // 画面被压缩/偏移、底栏被顶出视野（"窗口烂掉"）。
   int pic_w_ = 0;
   int pic_h_ = 0;
+  // —— GStreamer 出帧（零拷贝 GLMemory 纹理）——
+  // cur_frame_ = 当前持有并正在合成的纹理；frame_in_use_ = 对应的 sample 未归还。
+  // 样本必须在本帧画完后 release_frame()，否则 GstGL 的 pool 会卡住上游。
+  VideoFrame cur_frame_;
+  bool frame_in_use_ = false;
+  // 合成几何（fit_math 输出，舞台坐标系 = 逻辑像素、原点在顶栏下缘）
+  float video_x_ = 0.f;
+  float video_y_ = 0.f;
+  float video_w_ = 0.f;
+  float video_h_ = 0.f;
   // 缩略图预览（仅渲染线程访问）
   int thumb_img_ = 0;        // 悬停点画面的 nanovg 图像句柄（0 = 无）
   uint64_t thumb_seq_ = 0;   // 已上传的结果代数（变化才重建）
   float preview_posted_ = -1.f;  // 最近投递的悬停百分比（-1 = 未悬停，节流用）
   double prev_now_ = 0;
+  double yield_since_ = 0.0;  // d556：让出闸门起始时刻（0=未生效），2s 超时强制恢复绘制
 
   // —— v0.4.0 d68 统一指针三态机（UI_INTERACTION_PLAN §2/§3）——
   // PRESSED →（CLICK | DRAGGED）；单/双击走四事件三段式（单击=UP1 立即、
@@ -341,6 +373,12 @@ class RenderLoop {
   bool show_info_ = false;           // d146：三合一徽章总开关（唯一菜单勾选项；持久化经 UiPrefChanged）
   double media_at_ = 0;              // 媒体数据 2Hz 轮询时刻
   BadgeMedia media_{};               // 2Hz 轮询缓存（绘制与量化共用同一份）
+  // d569：媒体信息徽章 r2/r3 文本缓存 —— 数据源 2Hz、语言切换即失效；原先每帧
+  // 重建两条 std::string（≈10 次分配/帧，60fps = 600 次/秒）。
+  char info_r2_[160] = {};
+  char info_r3_[160] = {};
+  int info_rows_cached_ = 0;   // 0=未构建 2=分辨率/编码行 3=含音频行
+  int info_lang_cached_ = -1;  // 构建时的 i18n 语言（切换后强制重建）
   std::atomic<bool> menu_dismiss_{false};  // 主线程 ESC 请求（见 request_menu_dismiss）
   std::atomic<int> help_pending_{-1};      // d440：主线程帮助开关（-1 无 / 0 关 / 1 开）
   std::atomic<bool> input_reset_{false};   // d440：主线程焦点丢失复位请求
@@ -350,20 +388,23 @@ class RenderLoop {
   // 由合成器保持。下一帧的"是否变化"判定与这几份基准比较。
   ViewInput last_in_key_{};      // 上一次出帧的输入（比较时清零逐帧必变字段）
   PlaybackSnapshot last_snap_{}; // 上一次出帧的播放快照
+  uint64_t last_snap_ver_ = ~0ull;  // d562：last_snap_ 对应的快照版本（免重复拷贝）
   uint32_t last_hover_key_ = 0;  // d51：上一次出帧的悬停目标位掩码（坐标变化裁决基准）
   UiRegions last_regions_{};     // d59：上一次出帧的区域集（归因差集基准；只在出帧推进）
   int last_w_ = -1, last_h_ = -1;
   bool ever_drawn_ = false;
   double last_keepalive_ = 0;    // 静默期每 2s 强制重绘一帧（表面丢失自愈）
   std::atomic<bool> force_dirty_{false};  // set_pip/set_friendly_name 等 setter 置位
+  int dbg_damage_ = 0;      // d562：FR_DBG_DAMAGE 构造期取值（每帧不再 getenv）
+  bool dbg_video_map_ = false;  // d562：FR_DBG_VIDEO_MAP 构造期取值
   // —— v0.4.0 d56 FR_DBG_DAMAGE=3 诊断（出帧原因限频日志）——
   double last_dmg_log_ = 0;      // 上次 DMG3 日志时刻（限频 1s）
   // ★d320：渲染泵帧成本（卡顿归因 instrumentation）—— 出帧闸门放行 → swap 的
-  //   整帧耗时与 mpv 段耗时，按秒聚合打一条。4K HEVC 高动态内容下若 avg/max
+  //   整帧耗时与解码段耗时，按秒聚合打一条。4K HEVC 高动态内容下若 avg/max
   //   超过帧间隔（~40ms），即为显示泵过载（卡顿根源在渲染泵，不在解码）。
-  double frame_t0_ = 0.0, mpv_t0_ = 0.0;
+  double frame_t0_ = 0.0, dec_t0_ = 0.0;
   double pump_total_acc_ = 0.0, pump_total_max_ = 0.0;
-  double pump_mpv_acc_ = 0.0, pump_mpv_max_ = 0.0;
+  double pump_dec_acc_ = 0.0, pump_dec_max_ = 0.0;
   int pump_n_ = 0;
   double pump_log_at_ = 0.0;
   double last_draw_at_ = 0;      // 上次出帧时刻（DMG3 的 dt 分母）
@@ -377,7 +418,7 @@ class RenderLoop {
   // —— v0.4.0 d63 动画限帧 ——
   double last_anim_draw_ = 0;     // 上次纯动画类出帧时刻（30fps 闸门基准）
   // —— d161 拖拽缩放视频降帧 ——
-  double last_live_video_ = 0;    // 上次 live_resize 中 mpv 全管线出帧时刻（30fps 闸门基准）
+  double last_live_video_ = 0;    // 上次 live_resize 中出帧时刻（30fps 闸门基准）
 
   // —— d47 自适应等待 ——
   // 下一轮 wait_wake 的时长：出帧后 8ms（动画/播放逐帧推进），跳帧后 60ms
@@ -400,14 +441,14 @@ class RenderLoop {
   PlaybackSnapshot snap_cache_{};
 
   // —— d53 视频帧旗标驱动（渲染线程自有）——
-  // 播放中出帧率尊重视频帧率：mpv 报新帧（MPV_RENDER_UPDATE_FRAME）才出帧。
+  // 播放中出帧率尊重视频帧率：appsink 来新帧才出帧。
   // update() 会消费旗标，故 frame() 每 wake 只 peek 一次并**累积**进本成员；
   // skip/限流路径不清（旗标躺在成员里），真正渲染成功才清 —— 视频帧永不丢。
-  bool mpv_frame_pending_ = false;
+  bool frame_pending_ = false;
 
   // —— d44 常驻帧率显示（诊断）——
   bool show_fps_ = false;        // UI 渲染帧率（两次出帧间隔的 EMA）
-  bool show_video_fps_ = false;  // 视频播放帧率（mpv estimated-vf-fps，2Hz 轮询）
+  bool show_video_fps_ = false;  // 视频播放帧率（GstVideoInfo 帧率，2Hz 轮询）
   double fps_ema_ = 0;           // UI 帧率平滑值（0 = 无样本）
   double fps_last_draw_ = 0;     // 上一次出帧时刻（EMA 分母用，跳帧期间不打断）
   // d146：video_fps_at_/video_fps_ 已并入 media_at_/media_（BadgeMedia，见上）

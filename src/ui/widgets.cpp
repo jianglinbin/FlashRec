@@ -595,4 +595,47 @@ void win_button(NVGcontext* vg, const Theme& t, float x, float y, float w, float
   }
 }
 
+// 文本宽度缓存（d562）：8 槽 LRU；键 = 文本内容 + 字号（不含 vg —— 每线程单 ctx）。
+float text_width_cached(NVGcontext* vg, float font, const char* s) {
+  if (!s || !*s) return 0.f;
+  constexpr int kSlots = 8;
+  thread_local std::string keys[kSlots];
+  thread_local float fonts[kSlots] = {};
+  thread_local float widths[kSlots] = {};
+  thread_local int next = 0;
+  for (int i = 0; i < kSlots; ++i)
+    if (fonts[i] == font && keys[i] == s) return widths[i];
+  const float w = text_width(vg, font, s);
+  keys[next] = s;
+  fonts[next] = font;
+  widths[next] = w;
+  next = (next + 1) % kSlots;
+  return w;
+}
+
+// ---------------- 菜单行（d562） ----------------
+void menu_row_hover(NVGcontext* vg, const Theme& t, float x, float y, float w, float h) {
+  rounded_rect(vg, x + 4.f, y, w - 8.f, h, t.layout.badgeRadius, t.btnHoverBg);
+}
+
+void menu_check(NVGcontext* vg, float x0, float cy, NVGcolor col) {
+  nvgBeginPath(vg);
+  nvgMoveTo(vg, x0, cy + 1.f);
+  nvgLineTo(vg, x0 + 4.f, cy + 5.f);
+  nvgLineTo(vg, x0 + 11.f, cy - 4.f);
+  nvgStrokeColor(vg, col);
+  nvgStrokeWidth(vg, 2.f);
+  nvgLineCap(vg, NVG_ROUND);
+  nvgStroke(vg);
+}
+
+void draw_scrim(NVGcontext* vg, float w, float h) {
+  nvgGlobalAlpha(vg, 0.55f);
+  nvgBeginPath(vg);
+  nvgRect(vg, 0.f, 0.f, w, h);
+  nvgFillColor(vg, nvgRGBA(0x00, 0x00, 0x00, 160));
+  nvgFill(vg);
+  nvgGlobalAlpha(vg, 1.f);
+}
+
 }  // namespace fr

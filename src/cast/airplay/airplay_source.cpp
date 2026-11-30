@@ -42,18 +42,14 @@ typedef SSIZE_T ssize_t;
 #endif
 extern "C" {
 #include "dnssd.h"
+#include "app/time_util.h"
+
 #include "logger.h"
 #include "raop.h"  // 内含 stream.h / raop_ntp.h（audio/video_decode_struct 等）
 }
 
 namespace fr::cast {
 namespace {
-
-// 与主循环同源的单调秒（main.cpp 的 now 也是 steady_clock 的 double 秒）
-double mono_sec() {
-  using namespace std::chrono;
-  return duration_cast<duration<double>>(steady_clock::now().time_since_epoch()).count();
-}
 
 constexpr const char* kTag = "[AIR]";
 
@@ -156,8 +152,19 @@ double cb_audio_get_client_volume(void* cls) {
 
 void cb_video_pause(void* cls) { static_cast<AirplaySource*>(cls)->on_video_pause(); }
 void cb_video_resume(void* cls) { static_cast<AirplaySource*>(cls)->on_video_resume(); }
-void cb_audio_flush(void* cls) { static_cast<AirplaySource*>(cls)->stream().flush(); }
-void cb_video_flush(void* cls) { static_cast<AirplaySource*>(cls)->stream().flush(); }
+// ★d599（对齐 UxPlay）：flush 回调**不动管线**。
+//   · video_flush 在**任意一条连接销毁**时都会被调用（raop.c:574，注释写明 "in case
+//     TEARDOWN was not called"），并不代表用户停止投屏；
+//   · audio_flush 只是客户端要求丢弃积压（raop_rtp.c:340）。
+//   UxPlay 的两个 *_renderer_flush() 都是空函数，帧来了就送。我们过去在这里
+//   清 appsrc + 复位时基 + 等下一个 IDR，代价是：iPhone 镜像中途不发 IDR（d318），
+//   一次误触发的 flush 就让视频永久冻结、音视频时基分家（17:12:20 真机现场）。
+void cb_audio_flush(void* /*cls*/) {
+  FR_LOG_INFO("{} 音频 flush（忽略：不动管线，对齐 UxPlay）", kTag);
+}
+void cb_video_flush(void* /*cls*/) {
+  FR_LOG_INFO("{} 视频 flush（忽略：不动管线，对齐 UxPlay）", kTag);
+}
 
 void cb_mirror_video_running(void* cls, bool is_running) {
   static_cast<AirplaySource*>(cls)->on_mirror_video_running(is_running);
@@ -237,20 +244,54 @@ float cb_on_video_playlist_remove(void* cls) {
 
 // ————————————————————————————— AirplaySource —————————————————————————————
 
-AirplaySource::AirplaySource(EventBus& bus, const Config& cfg) : bus_(bus), cfg_(cfg) {
-  stream_ = std::make_unique<AirplayStream>(bus, cfg);
+AirplaySource::AirplaySource(EventBus& bus, const Config& cfg, MediaSink* sink)
+    : bus_(bus), cfg_(cfg), sink_(sink) {
+  stream_ = std::make_unique<AirplayStream>(bus, cfg, sink);
 }
 
 AirplaySource::~AirplaySource() { stop(); }
 
 bool AirplaySource::make_hw_addr(unsigned char out[6]) {
-  if (fr_net_if_hwaddr(out) == 0) return true;
-  // 无物理网卡 MAC（如只有 VPN）：随机 + 本地管理位（0x02），与 UxPlay find_mac
-  // 的回退同义；每次重启会变（iOS 会当成新设备，可接受）。
-  std::srand(static_cast<unsigned>(std::time(nullptr)));
-  for (int i = 0; i < 6; ++i) out[i] = static_cast<unsigned char>(std::rand() & 0xff);
-  out[0] = static_cast<unsigned char>((out[0] | 0x02) & ~0x01);
-  return false;
+  // d605：调试/取证用覆盖开关（与 FLASHREC_AUDIO_DEVICE 同一类单步开关）。
+  //   iOS 按 device_id 记忆「这台接收端走 AirPlay 1 还是 AirPlay 2 音频」：身份一变，
+  //   它会重新配对并按 AirPlay 2（buffered audio）协商，而我们只实现了 RAOP。
+  //   稳定身份后才能让客户端回到 RAOP 路径，这里是复现/验证该结论的入口。
+  if (const char* pinned = std::getenv("FLASHREC_AIRPLAY_MAC"); pinned && *pinned) {
+    unsigned int b[6] = {0};
+    if (std::sscanf(pinned, "%x:%x:%x:%x:%x:%x", &b[0], &b[1], &b[2], &b[3], &b[4], &b[5]) == 6) {
+      for (int i = 0; i < 6; ++i) out[i] = static_cast<unsigned char>(b[i] & 0xff);
+      FR_LOG_INFO("{} AirPlay device_id 按 FLASHREC_AIRPLAY_MAC 钉住 = {}", kTag, pinned);
+      return true;
+    }
+    FR_LOG_WARN("{} FLASHREC_AIRPLAY_MAC 解析失败（{}），改用默认身份", kTag, pinned);
+  }
+  if (fr_net_if_hwaddr(out) == 0) {
+    // d604：没有物理网卡 MAC 时，随机值必须**持久化**（net_if 注释里就是这么约定的，
+    //   此前实现只 random 不落盘）——否则每次重启 device_id 都变，iOS 把接收端当成
+    //   一台全新设备：AirPlay 音频会被重新协商成它并不支持的形态（真机抓包：手机改用
+    //   pair-setup → SETUP → RECORD，我们这边连音频会话都建不起来，声音留在手机上）。
+    const std::string path = paths::app_data_dir() + "/airplay_mac.txt";
+    unsigned int b[6] = {0};
+    if (FILE* f = std::fopen(path.c_str(), "r")) {
+      if (std::fscanf(f, "%x:%x:%x:%x:%x:%x", &b[0], &b[1], &b[2], &b[3], &b[4], &b[5]) == 6) {
+        for (int i = 0; i < 6; ++i) out[i] = static_cast<unsigned char>(b[i] & 0xff);
+        std::fclose(f);
+        FR_LOG_INFO("{} AirPlay device_id 复用持久化 MAC（无物理网卡 MAC）", kTag);
+        return false;  // 仍是"非物理"身份，保留告警语义
+      }
+      std::fclose(f);
+    }
+    std::srand(static_cast<unsigned>(std::time(nullptr)));
+    for (int i = 0; i < 6; ++i) out[i] = static_cast<unsigned char>(std::rand() & 0xff);
+    out[0] = static_cast<unsigned char>((out[0] | 0x02) & ~0x01);
+    if (FILE* f = std::fopen(path.c_str(), "w")) {
+      std::fprintf(f, "%02x:%02x:%02x:%02x:%02x:%02x\n", out[0], out[1], out[2], out[3], out[4],
+                   out[5]);
+      std::fclose(f);
+    }
+    return false;
+  }
+  return true;
 }
 
 bool AirplaySource::start() {
@@ -414,7 +455,7 @@ bool AirplaySource::start() {
 
 void AirplaySource::stop() {
   if (!running_.exchange(false)) return;
-  // 无会话也无妨：publish Stop 让播放侧收敛（幂等，mpv 侧空转）
+  // 无会话也无妨：publish Stop 让播放侧收敛（幂等，播放侧空转）
   publish_stop();
   teardown_stack("source stop");
 }
@@ -458,7 +499,7 @@ void AirplaySource::preempt_for_other_source() {
 
 void AirplaySource::tick() {
   if (!running_.load(std::memory_order_relaxed)) return;
-  const double now = mono_sec();
+  const double now = mono_now();
   check_watchdog(now);
   check_snapshot();
   // d248：数据面也要 tick —— 纯音频与镜像的会话类型判定需要一点时间窗口
@@ -487,7 +528,7 @@ bool AirplaySource::check_watchdog(double now_mono) {
   return true;
 }
 
-// —— snapshot 轮询：mpv 侧先 EOF（网络断）→ Stopped，这里同步收尾 lib 侧 ——
+// —— snapshot 轮询：播放侧先 EOF（网络断）→ Stopped，这里同步收尾 lib 侧 ——
 // ★d321：AirPlay 会话进入 Stopped（用户点停止/流自然结束）⇒ **整栈重启**
 //   （raop_destroy 断开手机 RTSP ⇒ 手机端退出投屏；mDNS goodbye+重注册 ⇒ 接收端
 //   重新出现在手机列表）。旧实现只关数据通道（stop_streams）—— 手机 RTSP 会话
@@ -507,7 +548,22 @@ void AirplaySource::check_snapshot() {
   if (snap.has_session && snap.source == CastSource::AirPlay) {
     owned_ = true;
     if (snap.state == TransportState::Stopped) {
-      FR_LOG_INFO("{} 播放侧已进入 Stopped，整栈重启（手机端退出投屏，接收端重新注册）", kTag);
+      // ★d622：整栈重启改为**事件驱动**（不等待），三种情形当场分流：
+      //   a) 连接已归零 —— 用户已经离开（iPhone 自己断开了 RTSP）。此时重启毫无意义，
+      //      只会制造 mDNS 空窗；直接放行，下次投屏即连即用。
+      //   b) 仍有连接 + last_reset_type_==0（nohold 换设备）—— 抢投接管，交给新会话。
+      //   c) 仍有连接 + 不是接管 —— 手机按了停止但 RTSP 还活着（d321 原病灶），
+      //      必须立即重启把它踢出投屏状态。
+      const int conns = conn_count_.load(std::memory_order_relaxed);
+      if (conns <= 0) {
+        FR_LOG_INFO("{} 播放侧 Stopped，连接已归零（用户已离开）→ 不重启整栈", kTag);
+        return;
+      }
+      if (last_reset_type_ == 0) {
+        FR_LOG_INFO("{} 播放侧 Stopped，nohold 换设备接管 → 不重启整栈", kTag);
+        return;
+      }
+      FR_LOG_INFO("{} 播放侧已进入 Stopped 且连接仍在 → 立即整栈重启（踢出投屏状态）", kTag);
       stop();
       start();
     }
@@ -548,8 +604,10 @@ void AirplaySource::reset_session(const char* why) {
 void AirplaySource::on_conn_init() {
   const int n = conn_count_.fetch_add(1) + 1;
   FR_LOG_INFO("{} 客户端连接建立（当前 {}）", kTag, n);
+  // d622：新连接建立即视为新会话开始 —— 清掉上一会话的 reset 类型，避免把接管误判成"还活着"
+  last_reset_type_ = -1;
   watchdog_armed_.store(true);
-  last_feedback_at_.store(mono_sec());
+  last_feedback_at_.store(mono_now());
 }
 
 void AirplaySource::on_conn_destroy() {
@@ -565,7 +623,7 @@ void AirplaySource::on_conn_destroy() {
   }
 }
 
-void AirplaySource::on_conn_feedback() { last_feedback_at_.store(mono_sec()); }
+void AirplaySource::on_conn_feedback() { last_feedback_at_.store(mono_now()); }
 
 void AirplaySource::on_conn_reset(int reason) {
   // reason 1 = 断网；2 = HLS 源不支持（lib 侧已拒绝，给一条日志即可）
@@ -592,6 +650,10 @@ void AirplaySource::on_audio_get_format(unsigned char ct, unsigned short spf, bo
                                         bool is_media, uint64_t audio_format) {
   FR_LOG_INFO("{} 音频格式：ct={} spf={} screen={} media={} format={}", kTag,
               static_cast<int>(ct), spf, using_screen ? 1 : 0, is_media ? 1 : 0, audio_format);
+  // ★d581：这条回调（SETUP 期的 audio_get_format，httpd 线程）比首个 RTP 音频帧早，
+  //   是"告诉播放器该挂哪套 appsrc caps"的唯一时机。之前这里只打日志，播放器永远
+  //   按 AAC-ELD 建链 ⇒ 音乐投送（ct=2 ALAC）整路作废、完全无声。
+  if (stream_) stream_->set_audio_ct(static_cast<int>(ct));
 }
 
 void AirplaySource::on_audio_set_volume(float volume_db) {
@@ -624,6 +686,9 @@ void AirplaySource::on_video_pause() {
 void AirplaySource::on_video_resume() { publish_play(); }
 
 void AirplaySource::on_mirror_video_running(bool running) {
+  // ★d586：镜像流起/止是"本次会话有没有视频轨"的权威信号（比"先到的是音频还是视频"
+  //   可靠 —— 镜像里音频常常先到）。直播会话开始时要靠它决定是否挂 GL 让出闸门。
+  if (stream_) stream_->set_mirror_running(running);
   AirplayEvent e;
   e.kind = running ? AirplayEvent::Kind::MirrorStarted : AirplayEvent::Kind::MirrorStopped;
   bus_.publish_airplay(e);

@@ -122,7 +122,8 @@ LRESULT CALLBACK resize_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
   // （冻结 FBO 重建 + 暂停 mpv 重渲，用旧纹理拉伸），避免每帧做重活。
   if (self && msg == WM_ENTERSIZEMOVE) self->set_resizing(true);
   if (self && msg == WM_EXITSIZEMOVE) self->set_resizing(false);
-  if (self && (msg == WM_SIZE || msg == WM_DPICHANGED)) self->mark_size_dirty();
+  // d562：WM_SIZE/WM_DPICHANGED 的 mark_size_dirty 随 take_size_dirty 一起删除 ——
+  // 渲染线程早已每帧自算窗口尺寸（d47），该脏标志无消费者。
   // d74 剪贴板变更通知（AddClipboardFormatListener 注册后生效；纯通知，
   // 文本读取在回调里做——回调由 clipboard 模块经 on_clipboard_update 登记）
   if (self && msg == WM_CLIPBOARDUPDATE) {

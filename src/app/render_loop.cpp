@@ -20,9 +20,11 @@
 #include "app/event_bus.h"
 #include "app/i18n.h"  // v0.6.2 d362：界面文案多语言
 #include "platform/gl_lock.h"
+#include "platform/gst_gl_context.h"
 #include "platform/interaction.h"
 #include "platform/seh_guard.h"
 #include "platform/window_glfw.h"
+#include "player/fit_math.h"
 #include "player/player_controller.h"
 #include "player/thumb_preview.h"
 #include "ui/theme.h"
@@ -31,40 +33,23 @@
 #include "ui/views/player_view.h"
 #include "ui/views/update_dialog.h"
 #include "ui/widgets.h"
+#include "app/time_util.h"
 
 namespace fr {
 
 namespace {
-double mono_now() {
-  using namespace std::chrono;
-  return duration_cast<duration<double>>(steady_clock::now().time_since_epoch()).count();
-}
 
-// mpv GL 符号解析（渲染线程持有 GL 上下文，glfwGetProcAddress 本身线程安全）
-void* gl_proc(void* /*user*/, const char* name) {
-  return (void*)glfwGetProcAddress(name);
-}
-
-// —— d125：显卡驱动故障的 SEH 兜底 ——
-// 全项目只有**一条**高危路径：mpv 的 GL 渲染链（render_frame → mpv_render_context_render）。
-// 老 AMD 驱动（HD 6570 / Catalyst 15.7.1）在编译/执行 mpv 的 NV12→RGB 转换 pass 时会
-// 直接抛访问违例（0xC0000005，实测写 NULL+0x10）—— 这是**驱动内部**故障，C++ 的
-// try/catch 接不住（它不是 C++ 异常），进程当场退出、日志都来不及落盘：minidump 里
-// 5 次崩溃的 ExceptionAddress 逐字节相同（atio6axx.dll+0xD7804C），与 flashrec.exe /
-// libmpv-2.dll 都无关。这里用 __try/__except 把这一小段包住：接住 → 上报 → 下一帧
-// 自动切软件渲染（d124 的 SW 后端），换成"出画"而不是"闪退"。
-struct GlRenderJob {
-  PlayerController* player = nullptr;
-  unsigned fbo = 0;
-  int w = 0;
-  int h = 0;
+// —— GL 上下文租约（GStreamer 时代必需）——
+// GstGL 在解码线程上要创建与自己共享的上下文，wglShareLists 要求共享源（我们的
+// HGLRC）**不在任何线程 current**；而渲染线程如果长期占着上下文，就会稳定拿到
+// ERROR_BUSY(0xaa) → glupload not-linked → 全黑。
+// 规则：只在真正要画的那几毫秒持有，画完立刻让出（M1a §7 铁律 3）。
+struct GlLease {
+  GlLease() { platform::gl_acquire_current(); }
+  ~GlLease() { platform::gl_release_current(); }
+  GlLease(const GlLease&) = delete;
+  GlLease& operator=(const GlLease&) = delete;
 };
-
-// 必须是普通函数指针：__try 所在函数不能有需要析构的 C++ 对象（MSVC C2712）。
-void gl_render_job(void* arg) {
-  auto* j = static_cast<GlRenderJob*>(arg);
-  j->player->render_frame(static_cast<int>(j->fbo), j->w, j->h);
-}
 
 // —— d43 按需渲染：变化判定 ——
 // d59 起渲染侧的"是否变化"判定整体并入 frame() 的**归因表**（矩形集即判定）：
@@ -206,7 +191,13 @@ void draw_prompt_btn(NVGcontext* vg, const Theme& t, float x, float y, float w, 
 
 RenderLoop::RenderLoop(WindowGLFW& window, EventBus& bus, PlayerController& player,
                        ViewStateChannel& channel, const Theme& theme)
-    : window_(window), bus_(bus), player_(player), channel_(channel), theme_(theme) {}
+    : window_(window),
+      bus_(bus),
+      player_(player),
+      channel_(channel),
+      theme_(theme),
+      dbg_damage_(getenv("FR_DBG_DAMAGE") ? atoi(getenv("FR_DBG_DAMAGE")) : 0),
+      dbg_video_map_(getenv("FR_DBG_VIDEO_MAP") != nullptr) {}
 
 // d182：运行时换肤交接（主线程调）。渲染线程帧首应用，切换后整窗重绘。
 void RenderLoop::set_theme(const Theme& t) {
@@ -244,12 +235,12 @@ bool RenderLoop::init_gl_resources() {
     FR_LOG_ERROR("[UI] nanovg 初始化失败（渲染线程）");
     return false;
   }
-  // mpv render context 需要 current 的 GL 上下文 —— 在渲染线程内初始化
-  if (player_.init_render(&gl_proc, nullptr)) {
-    render_ready_.store(true, std::memory_order_release);
-    FR_LOG_INFO("[UI] mpv render context 就绪（渲染线程）");
+  // GStreamer：把产品自绘 UI 的 WGL 上下文包给 GstGL（共享纹理），
+  // 必须在渲染线程 current 的上下文里做 —— GstGL 需要真实的 GL 上下文句柄。
+  if (player_.attach_gl()) {
+      FR_LOG_INFO("[UI] GStreamer GL 上下文挂接就绪（渲染线程）");
   } else {
-    FR_LOG_WARN("[UI] mpv render 初始化失败（继续运行，投屏不出画面）");
+    FR_LOG_WARN("[UI] GStreamer GL 上下文挂接失败（继续运行，投屏不出画面）");
   }
   return true;
 }
@@ -317,6 +308,8 @@ void RenderLoop::run() {
     return;
   }
   prev_now_ = mono_now();
+  // 初始化完成即让出上下文：留在 current 会挡住 GstGL 的 wglShareLists。
+  platform::gl_release_current();
 
   while (!quit_.load(std::memory_order_acquire)) {
     // 空闲等唤醒。d47 改自适应：一切改动点（输入回调 / DMR 驱动的发布 / 意图
@@ -329,14 +322,34 @@ void RenderLoop::run() {
     //（header 的 wait_wake 注释有真机栈证据）。
     wait_wake(next_wait_);
     if (quit_.load(std::memory_order_acquire)) break;
+    // d547：直播建链窗口 —— 推流线程唤醒 GstGL 时若本线程正持有上下文，
+    // wglShareLists 必返回 ERROR_BUSY(0xaa)，整条 GL 管线 not-linked（0 帧）。
+    // 闸门期间停绘并保持「上下文不 current」，让 GstGL 完成共享。
+    // d556：闸门必须有上限。真机 AirPlay 镜像「帧在进但不出画」时闸门一直不清，
+    // 渲染线程无限停绘 → 窗口停在最后一次 alpha=0 的透明帧上（整窗透桌面）。
+    // 2s 内 GstGL 还没出帧就强制恢复绘制：宁可先画背景/标题，也不留透明洞。
+    if (platform::gl_yield_active()) {
+      if (yield_since_ <= 0.0) yield_since_ = mono_now();
+      if (mono_now() - yield_since_ > 2.0) {
+        platform::gl_yield_for_gst(false);
+        yield_since_ = 0.0;
+        FR_LOG_WARN("[UI] 让出闸门超时 2s（GstGL 未出帧）→ 强制恢复绘制");
+      }
+      platform::gl_release_current();
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      continue;
+    }
+    yield_since_ = 0.0;
     frame(mono_now());
   }
 
   // —— 收尾：GL 资源必须在本线程销毁 ——
-  if (pic_img_ != 0) {
-    nvg_.delete_image(pic_img_);
-    pic_img_ = 0;
+  platform::gl_acquire_current();
+  for (PicSlot& s : pic_slots_) {
+    if (s.img != 0) nvg_.delete_image(s.img);
+    s = PicSlot{};
   }
+  pic_img_ = 0;
   if (thumb_img_ != 0) {
     nvg_.delete_image(thumb_img_);
     thumb_img_ = 0;
@@ -410,7 +423,67 @@ DmgRect badge_column_rect(bool fullscreen, float top_bar_h, int win_w, int lines
 }
 }  // namespace
 
+// d569：媒体信息徽章 r2/r3 文本重建（原在绘制段每帧构造，≈10 次分配/帧）。
+// 触发：2Hz 媒体轮询后 / 徽章刚打开 / i18n 语言切换（绘制段兜底）。
+void RenderLoop::rebuild_info_rows() {
+  const BadgeMedia& m = media_;
+  info_rows_cached_ = 0;
+  info_r2_[0] = '\0';
+  info_r3_[0] = '\0';
+  info_lang_cached_ = static_cast<int>(i18n::lang());
+  if (m.w <= 0) return;  // 与原逻辑一致：无分辨率不画媒体行
+
+  auto f1 = [](double x) {
+    char t[32];
+    snprintf(t, sizeof(t), "%.1f", x);
+    return std::string(t);
+  };
+  std::string s =
+      tr(i18n::StrId::InfoResolution) + std::to_string(m.w) + "×" + std::to_string(m.h);
+  s += tr(i18n::StrId::InfoVideoCodec);
+  s += m.vcodec.empty() ? "-" : m.vcodec;
+  if (m.vbr > 0)
+    s += tr(i18n::StrId::InfoBitrate) + f1((double)m.vbr / 1e6) + "Mbps";
+  else
+    s += tr(i18n::StrId::InfoBitrateNone);
+  if (!m.hwname.empty()) {
+    if (m.hwname == "no")
+      s += tr(i18n::StrId::InfoSwDecode);
+    else
+      s += tr(i18n::StrId::InfoHwDecode) + m.hwname;
+  }
+  snprintf(info_r2_, sizeof(info_r2_), "%s", s.c_str());
+  info_rows_cached_ = 2;
+
+  if (!m.acodec.empty() || m.asr > 0 || m.ach > 0 || m.abr > 0) {
+    std::string a = tr(i18n::StrId::InfoAudio);
+    a += m.acodec.empty() ? "-" : m.acodec;
+    a += tr(i18n::StrId::InfoSampleRate);
+    if (m.asr > 0) {
+      char t[32];
+      snprintf(t, sizeof(t), "%gkHz", m.asr / 1000.0);
+      a += t;
+    } else {
+      a += "-";
+    }
+    a += tr(i18n::StrId::InfoChannels);
+    a += m.ach > 0 ? std::to_string(m.ach) : std::string("-");
+    a += tr(i18n::StrId::InfoBitrate);
+    if (m.abr > 0) {  // 文本从量化值派生（kbps 整数；原始码率会抖）
+      char t[32];
+      snprintf(t, sizeof(t), "%lldkbps", std::llround((double)m.abr / 1000.0));
+      a += t;
+    } else {
+      a += "-";
+    }
+    snprintf(info_r3_, sizeof(info_r3_), "%s", a.c_str());
+    info_rows_cached_ = 3;
+  }
+}
+
 void RenderLoop::frame(double now) {
+  // 每帧租用 GL 上下文：GstGL 需要它「大部分时间不在 current」才能共享上下文。
+  GlLease gl_lease;
   // GL 临界区：macOS 需要与 Cocoa 主线程的 drawable 访问互斥（Win/Linux 空实现）
   FR_GL_GUARD();
 
@@ -584,17 +657,18 @@ void RenderLoop::frame(double now) {
   // d50：快照按版本号读取 —— 版本没变时复用上次内容，跳过 mutex + 3 个字符串
   // 的整份拷贝（事件洪流期每个 wake 都全量拷一遍是 CPU 空转的另一来源）。
   // EventBus 快照唯一写点 publish_player 每次必推版本号，版本不变 = 内容必同。
-  PlaybackSnapshot snap;
+  PlaybackSnapshot snap_new;
   {
     const uint64_t sver = bus_.snapshot_version();
-    if (sver == snap_ver_seen_) {
-      snap = snap_cache_;
-    } else {
-      snap = bus_.snapshot();
-      snap_cache_ = snap;
+    if (sver != snap_ver_seen_) {
+      snap_new = bus_.snapshot();
+      snap_cache_ = snap_new;
       snap_ver_seen_ = sver;
     }
   }
+  // d562：版本未变时直接引用缓存 —— 此前每帧 `snap = snap_cache_` 是整份拷贝
+  //（PlaybackSnapshot 含 6 个 std::string），播放中 25fps 就是每秒 150 次字符串分配。
+  const PlaybackSnapshot& snap = snap_cache_;
   // ★d432：解码档位真值同步（active = 最近一次实际下发；pending = AirPlay 会话
   //   挂起档）。必须在菜单构造之前读取，菜单打开当帧即能显示「下次生效」。
   hwdec_mode_ = player_.active_hwdec_mode();
@@ -604,17 +678,16 @@ void RenderLoop::frame(double now) {
   const bool has_picture = snap.picture_ready && !snap.uri.empty();
 
   // —— d53：视频帧旗标 peek（每 wake 恰好一次，skip/限流路径也不丢）——
-  // 播放中出帧率尊重视频帧率：mpv 报新帧才出帧（视频 25fps = 25 次出帧），
+  // 播放中出帧率尊重视频帧率：appsink 来新帧才出帧（视频 25fps = 25 次出帧），
   // UI 动画帧（OSD/淡出/悬停）独立按 20fps 插入。取代 d48 的「播放不限 60fps」
   // ——用户实测 720p25 投屏恒 60fps 出帧 GPU 16%+，其中大半是白跑的呈现+合成。
   if (has_picture) {
-    // d124：GL 渲染后端被判定失效（老显卡驱动编译不了 mpv 的 GLSL 转换 pass）
-    // → 在此切到软件渲染。必须落在渲染线程：mpv_render_context_free 要求与 create
-    // 同线程、同 GL 上下文。切换成功即强制重渲一帧，否则画面会一直停在切换前那帧。
-    if (player_.switch_video_backend_if_needed()) mpv_frame_pending_ = true;
-    mpv_frame_pending_ = mpv_frame_pending_ || player_.video_needs_render();
-    // d124：顶栏"软件渲染"徽章的数据源（渲染线程自己的真值，当帧即准）
-    in.sw_video = player_.software_video();
+    // GStreamer 后端自己产帧；这里只取"有没有新帧"作为重绘理由。
+    // 出帧节奏由 appsink(max-buffers=2, drop=true) 控制，不再有旧内核的 update 旗标。
+    frame_pending_ = player_.frame_pending();  // 仅探测（样本留给下面的 take_frame）
+    // d124 时代的 GPU 兜底已退场：GstGL 取不到纹理时走系统内存 RGBA 分支（后端内部），
+    // 对渲染线程而言仍是一张普通纹理，不再有"软件渲染"的第二条合成链。
+    in.sw_video = false;
   }
   // d310：标题栏硬/软解徽章数据源 —— media_ 是 2Hz 轮询缓存（与三合一徽章同源，
   // 空串=取不到不画不猜；"no"=软解；其余=硬解后端名）。同 sw_video：渲染线程
@@ -646,20 +719,21 @@ void RenderLoop::frame(double now) {
 
   // —— d43 按需渲染（脏帧）：静默期完全不出帧 ——
   // 背景：主线程每 8ms publish+wake 一次；此前渲染线程醒来就整条 GL 链全跑
-  // （mpv 重渲 + nanovg 全场景 + swap + DWM 合成），静默待机恒 ~120fps ——
+  // （视频重渲 + nanovg 全场景 + swap + DWM 合成），静默待机恒 ~120fps ——
   // 用户任务管理器实锤核显白吃 15%+ GPU。现在画面与上一帧完全一致就跳过：
   // 不 begin_frame、不 swap，已呈现画面由合成器保持。
   // "活动"判定三路：① 内容变化（输入/快照/窗口尺寸/新缩略图/强制置位）；
   // ② 计划中的动画窗口（都有可计算的静止边界，不能漏 —— 漏一个 = UI 冻结）；
   // ③ 2s 兜底心跳（表面被系统丢弃等异常的自愈重绘）。
   const auto& Lay = theme_.layout;
-  // FR_DBG_DAMAGE 级别（1=脏矩形描边+坐标日志，3=额外限频原因日志）；每帧一次 getenv
-  const int dbg_lvl_ = getenv("FR_DBG_DAMAGE") ? atoi(getenv("FR_DBG_DAMAGE")) : 0;
+  // FR_DBG_DAMAGE 级别（1=脏矩形描边+坐标日志，3=额外限频原因日志）
+  // d562：构造期读一次（环境变量不支持热改），不再每帧 getenv ×2
+  const int dbg_lvl_ = dbg_damage_;
   const bool forced = force_dirty_.exchange(false, std::memory_order_acq_rel);
   // d46：视频播放中必须恒出帧——快照 position 只 1s 节流（GENA 位置类），不补这条
   // 投屏画面会变 1fps 幻灯片（诊断旁路掩盖了它：d44 时代徽章开着恒 60fps 从未触发）。
   // 暂停/待机/无画面仍走跳帧。d53 起播放中的出帧驱动由 playing_video 旗标条款
-  // 升级为 mpv_frame_pending_（见上）——不只是"恒出帧"，而是"视频帧率出帧"。
+  // 升级为 frame_pending_（见上）——不只是"恒出帧"，而是"视频帧率出帧"。
   const bool playing_video = has_picture && snap.state == TransportState::Playing;
   // d51：悬停语义脏判定的前置量。d59 起出帧判定整体并入下方归因表（矩形集即判定）：
   // 旧的 scheduled/hover_dirty/input_dirty 布尔被逐条矩形归因取代 —— 布尔说"变了"
@@ -813,16 +887,21 @@ void RenderLoop::frame(double now) {
   //     缩略图浮层 / 按钮缓动槽位 / 诊断徽章列）；
   //   瞬时事件：旧∪新矩形（悬停差集 / state 切换 / OSD 与浮层出现·消失 / 按下边沿）。
   // 几何唯一来源 = UiRegions：本帧 R 与上帧 last_regions_ 逐字段差集归因。
-  // 不可区域化的条目保持整窗：视频整窗底层（mpv 帧）/ 窗口形态 / 媒体信息类快照 /
+  // 不可区域化的条目保持整窗：视频整窗底层（视频帧）/ 窗口形态 / 媒体信息类快照 /
   // on_refresh 与 set_pip（forced）/ 首帧 / 2s 心跳自愈（勿动）。
   // 安全阀：并集 bbox > 60% 窗口面积升整窗（免碎片矩形，绘制成本近似整窗）。
   // ⚠️ 新增会改变画面的状态/字段必须在此表加归因条目（延续 d43/d51 铁律）；
   //    漏归因 = 残影，由 2s 心跳自愈 + FR_DBG_DAMAGE=2 差分校验器兜底。
+  // d569：底栏几何本帧只算一次（原 compute_regions / bar_hit / draw_bottom_bar 各自算，
+  // 每帧 6 次 geom_of；Geom 只依赖 w/h/snap/media，与冻结前后输入无关，可安全共用）。
+  const Geom geom_now =
+      geom_of(nvg_.ctx(), theme_, (float)w, (float)h, snap, snap.has_session);
   const float fade_now =
       pip_mode_ ? 1.f : chrome_fade(nvg_.ctx(), theme_, (float)w, (float)h, snap, in,
                                     snap.has_session);
   UiRegions R = compute_regions(nvg_.ctx(), theme_, (float)w, (float)h, snap, in,
-                                snap.has_session, pip_mode_, fade_now, thumb_ != nullptr);
+                                snap.has_session, pip_mode_, fade_now, thumb_ != nullptr,
+                                &geom_now);
   // —— v0.6.4：更新弹窗布局（绘制/hit-test/归因唯一来源）——
   // 模态卡片几何随窗口尺寸自适应，每帧出帧路径重算；跳帧路径不需要。
   UpdateDialogLayout update_lay;
@@ -881,7 +960,7 @@ void RenderLoop::frame(double now) {
   }
   if (forced) dmg_all(1u << 2);                        // set_pip/名字/on_refresh/菜单开关
   if (w != last_w_ || h != last_h_) dmg_all(1u << 3);  // 尺寸
-  if (mpv_frame_pending_) dmg_all(1u << 7);            // 视频新帧（整窗底层，不可区域化）
+  if (frame_pending_) dmg_all(1u << 7);            // 视频新帧（整窗底层，不可区域化）
   if (now - last_keepalive_ >= 2.0) dmg_all(1u << 9);  // 2s 心跳（自愈通道，勿动）
 
   // —— 瞬时：窗口形态（全屏/最大化/圆角）——
@@ -1152,141 +1231,152 @@ void RenderLoop::frame(double now) {
     last_dmg_log_ = now;
   }
 
-  // 是否处于"用户拖拽调整大小"中。d63 曾整链冻结（FBO 重建 + mpv 重渲全停，
+  // 是否处于"用户拖拽调整大小"中。d63 曾整链冻结（FBO 重建 + 视频重渲全停，
   // 画面 = 旧帧拉伸）防「每帧 glTexImage2D + 全视频管线」拖拽卡顿；
-  // d161 改为**降帧续渲**：FBO 重建与 mpv 重渲共用 30fps 时钟（kLiveResizeVideoSec，
+  // d161 改为**降帧续渲**：FBO 重建与视频重渲共用 30fps 时钟（kLiveResizeVideoSec，
   // 与 d63 动画限帧同先例），未到点的帧沿用旧容量 FBO 的有效内容拉伸顶上，
   // 到点先按新尺寸重建再全渲染 —— 拖拽中视频持续更新且长宽比始终正确。
   // 重建放行的依据：app_fbo_ 在 live_resize 中本就每帧精确重建实测无感
-  //（d60 注释：分配走驱动内存池），视频 FBO 同价；大头是 mpv 全管线，已限到 30fps。
+  //（d60 注释：分配走驱动内存池），视频 FBO 同价；大头是视频全管线，已限到 30fps。
   const bool live_resize = window_.interactive_resize();
   static constexpr double kLiveResizeVideoSec = 1.0 / 30.0;  // d161：拖拽中视频降帧间隔
 
   // d214：**视频 stage 区域** —— 标题栏（顶栏）可见时**不计入**渲染区，视频从其下缘开始；
   // 标题栏隐藏（全屏 / 画中画）时才允许占满整窗。规则由用户定：标题栏常显为窗口模式，
   // 但它是 chrome、不属于"画面应该覆盖"的区域；操作栏是自动隐藏的悬浮层，不抠。
-  // FBO 按 stage 的**物理**尺寸分配（高 DPI 下保持清晰），mpv 依此比例做 cover/contain。
+  // FBO 按 stage 的**物理**尺寸分配（高 DPI 下保持清晰），fit_math 依此比例做 cover/contain。
   const bool topbar_shown = !in.fullscreen && !pip_mode_;
   const float stage_top = topbar_shown ? theme_.layout.topBarH : 0.f;
   const int stage_h = (int)std::lround((float)h - stage_top);
-  const int stage_fb_w = (int)std::lround((float)fb_w);
-  const int stage_fb_h = (int)std::lround((float)(h - stage_top) * px_ratio);
-  if (stage_h <= 0 || stage_fb_h <= 0) return;
-  const bool size_changed = stage_fb_w != fbo_.width() || stage_fb_h != fbo_.height();
-
-  // —— ① 视频路径：mpv → FBO（仅画面就绪时）——
-  mpv_t0_ = mono_now();  // ★d320：mpv 渲染段计时
+  if (stage_h <= 0) return;
+  // ★d623：波纹绘制抽成局部函数 —— 普通窗口画在整窗舞台；画中画模式画在小窗内。
+  //   之前画中画无效的根因：PiP 分支在"没有视频纹理"时用 draw_standby_mini 覆盖整窗，
+  //   而纯音频会话恰好永远没有视频纹理，波纹刚画上去就被待机小窗盖掉。
+  auto draw_viz = [&]() {
+    const int vt = visualizer_.load(std::memory_order_acquire);
+    viz_.set_type(static_cast<ui::VisualizerType>(vt < 0 || vt > 6 ? 2 : vt));
+    if (vt <= 0) return;
+    const AudioSpectrum sp = player_.audio_spectrum();
+    ui::VisualizerFrame vf;
+    vf.valid = sp.valid;
+    vf.peak = sp.peak;
+    vf.rms = sp.rms;
+    for (int i = 0; i < 16; ++i) vf.band[i] = sp.band[i];
+    viz_.draw(nvg_.ctx(), theme_, 0.0f, 0.0f, (float)w, (float)h, vf, dt);
+    // 波纹是持续动画 —— 每帧整窗失效，否则只画到"事件触发的那一帧"，
+    //   交叉淡入/相位推进都停在旧帧上（实测：切换后画面停在上一型的首帧）。
+    if (snap.state == TransportState::Playing) {
+      force_dirty_.store(true, std::memory_order_release);
+    }
+  };
+  // —— ① 视频层：GStreamer 出帧（GLMemory 零拷贝纹理）→ 几何交给 fit_math ——
+  // 旧 mpv 路径整体退场（mpv→fbo_→nanovg 句柄 + SEH + 软件上传）：
+  //   · 纹理由 GstGL 在解码线程产出，与 UI 共享同一 GL 上下文，这里只取纹理名注册；
+  //   · 缩放/填充/平移不再让后端重渲，合成期按 VideoGeometry 算目标矩形（规格 §5.3）。
+  dec_t0_ = mono_now();  // ★d320 计时字段沿用（现为「出帧 + 注册 + 几何」段）
   bool have_src = false;
   if (has_picture) {
-    // 只在真正重渲时推进 FBO 内容 —— d50 起按 mpv 更新旗标门控（视频层的
-    // "区域重绘"）：mpv 报告有新帧（播放中的新画面、seek/暂停切换后的首帧）
-    // 或 FBO 刚重建（内容为空）才跑完整视频渲染链；否则 FBO 里仍是上一帧的
-    // 有效画面，UI 重绘直接复用该纹理 —— 暂停时操作 UI / 播放中的纯 UI 帧
-    // 不再白跑 mpv 渲染（此前每一帧 UI 重绘都无条件重渲一遍视频）。
-    // d53：旗标在 frame() 开头 peek 一次累积进 mpv_frame_pending_（skip/限流
-    // 也不丢），这里只读成员、不再调 video_needs_render()（二次调用会消费
-    // 下一帧的旗标）。
-    // d161：拖拽缩放中按 30fps 降帧续渲（见上），未到点沿用旧容量 FBO 内容拉伸显示。
-    bool fbo_fresh = false;
-    // d161：live_resize 中 FBO 重建与 mpv 重渲共用 30fps 时钟 —— 未到点不重建
-    //（新纹理内容为空，重建即黑帧），旧容量 FBO 内容仍有效，合成端拉伸显示；
-    if (size_changed && (!live_resize || now - last_live_video_ >= kLiveResizeVideoSec)) {
-      if (!fbo_.ensure(stage_fb_w, stage_fb_h)) return;
-      fbo_fresh = true;
-    } else if (fbo_.fbo() == 0) {
-      // 拖动中首次也要保证有可用 FBO（否则没内容可拉伸）
-      if (!fbo_.ensure(stage_fb_w, stage_fb_h)) return;
-      fbo_fresh = true;
+    VideoFrame f;
+    if (player_.take_frame(&f) && f.texture != 0) {
+      if (frame_in_use_) {  // 上一帧还没画完就再来一帧：先还再取，绝不持双帧
+        player_.release_frame();
+        frame_in_use_ = false;
+      }
+      cur_frame_ = f;
+      frame_in_use_ = true;
     }
-    const bool video_due = !live_resize || now - last_live_video_ >= kLiveResizeVideoSec;
-    const bool rerender = fbo_fresh || (mpv_frame_pending_ && video_due);
-    if (rerender && live_resize) last_live_video_ = now;
-    if (rerender) {
-      if (player_.software_video()) {
-        // d124 软件兜底路径：mpv 在 CPU 侧出 RGBA 缓冲（不碰任何着色器），
-        // 由这里直接上传到视频 FBO 的纹理 —— FBO 的内容即其颜色附件，
-        // 后续 nvgImagePattern 贴图 / 合成链与 GL 路径完全一致，无需改动。
-        const int vw = fbo_.alloc_width(), vh = fbo_.alloc_height();
-        fbo_.bind();
-        glClearColor(0, 0, 0, 0);
-        glClear(GL_COLOR_BUFFER_BIT);  // 上传失败/尺寸不匹配时留透明，避免残留脏内容
-        glBindFramebuffer(GL_FRAMEBUFFER, 0);
-        if (player_.render_sw_frame(vw, vh)) {
-          const unsigned char* px = player_.sw_pixels();
-          if (px != nullptr) {
-            // 逐行 = w*4 字节，天然 4 字节对齐，无需动 UNPACK_ALIGNMENT
-            glBindTexture(GL_TEXTURE_2D, fbo_.texture());
-            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, vw, vh, GL_RGBA, GL_UNSIGNED_BYTE, px);
-          }
-        }
-      } else {
-        fbo_.bind();
-        glClearColor(0, 0, 0, 0);
-        glClear(GL_COLOR_BUFFER_BIT);
-        // mpv 的 fbo.w/h 语义是「FBO **容量**尺寸」而非内容尺寸
-        // （render_gl.h: "This must refer to the size of the framebuffer. This must always be set."）。
-        // 容量恒等于内容（framebuffer.h：尺寸变化即精确重建，无棘轮），传容量即传内容。
-        // 注意 mpv 只按 fbo.w/h 定宽高比、不负责居中摆放，居中是"把整张纹理映射到整窗"实现的。
-        // d125：整条调用包在 SEH guard 里 —— 这是驱动故障的唯一高危入口，接不住就闪退。
-        GlRenderJob job;
-        job.player = &player_;
-        job.fbo = fbo_.fbo();
-        job.w = fbo_.alloc_width();
-        job.h = fbo_.alloc_height();
-        platform::SehFault fault;
-        if (!platform::sehCall(&gl_render_job, &job, &fault)) {
-          glBindFramebuffer(GL_FRAMEBUFFER, 0);
-          // 上报 → 下一帧帧首的 switch_video_backend_if_needed() 会切到 SW 后端
-          player_.report_gl_crash();
-          mpv_frame_pending_ = true;  // 逼下一帧重走渲染链（这次走 SW 分支）
-          next_wait_ = 0.008;         // 且尽快回来，不要等跳帧的 60ms 兜底间隔
-          FR_LOG_ERROR("[MPV] GL 渲染链抛驱动异常已被 SEH 接住 code=0x{:X} addr={} → 降级软件渲染",
-                       static_cast<unsigned long>(fault.code), fault.address);
-          // 本帧就此作罢：驱动内部状态未知，不再往下走 nvg / blit / swap，
-          // 让窗口停留在上一帧画面（这几处早期 return 是本函数既有模式）。
-          return;
-        }
-        glBindFramebuffer(GL_FRAMEBUFFER, 0);
-      }
-      mpv_frame_pending_ = false;  // d53：真正渲完才清（skip/限流路径不清，视频帧不丢）
-
-      // 尺寸观测（opt-in）：设 FR_DBG_SIZE=1 时，在"三套尺寸任一变化"的那一帧打印。
-      // 比"只打前 N 帧"有用：能直接看到窗口缩放时 win / fbo 是否跟着走。
-      // 排查"画面不随窗口缩放 / 全屏尺寸不对 / 穿窗 / 镜像"时的第一手证据 —— 正常状态静默。
-      {
-        static int last_w = -1, last_h = -1, last_cw = -1, last_ch = -1, last_aw = -1, last_ah = -1;
-        if (getenv("FR_DBG_SIZE")) {
-          const int cw = fbo_.width(), ch = fbo_.height();
-          const int aw = fbo_.alloc_width(), ah = fbo_.alloc_height();
-          if (w != last_w || h != last_h || cw != last_cw || ch != last_ch || aw != last_aw ||
-              ah != last_ah) {
-            last_w = w; last_h = h; last_cw = cw; last_ch = ch; last_aw = aw; last_ah = ah;
-            FR_LOG_INFO("[SIZE] win={}x{} fbo_content={}x{} fbo_alloc={}x{}", w, h, cw, ch, aw, ah);
-          }
+    if (cur_frame_.texture != 0) {
+      // 纹理 → 图像句柄：按 (纹理名, 尺寸) 命中缓存（GstGL 纹理池会轮转多张）。
+      int img = 0;
+      for (const PicSlot& s : pic_slots_) {
+        if (s.img != 0 && s.tex == cur_frame_.texture && s.w == cur_frame_.width &&
+            s.h == cur_frame_.height) {
+          img = s.img;
+          break;
         }
       }
-
-      // 注册为 nanovg 图像：nvgImagePattern 收 nanovg 句柄，不是裸 GL 纹理名
-      // （传错会采样空纹理 → 画面区域全透明），w/h 必须是**纹理容量**。
-      // flags 传 0：**不加任何翻转标志**。mpv 渲进 FBO 的朝向已经与 nanovg 的
-      // 采样约定一致，加 NVG_IMAGE_FLIPY 反而会造成上下镜像（d17/d18 实测）。
-      if (pic_img_ == 0 || fbo_.texture() != pic_tex_ || fbo_.alloc_width() != pic_w_ ||
-          fbo_.alloc_height() != pic_h_) {
-        if (pic_img_ != 0) nvg_.delete_image(pic_img_);
-        pic_img_ = nvg_.create_image_from_handle(fbo_.texture(), fbo_.alloc_width(),
-                                                fbo_.alloc_height(), 0);
-        pic_tex_ = fbo_.texture();
-        pic_w_ = fbo_.alloc_width();
-        pic_h_ = fbo_.alloc_height();
+      if (img == 0) {
+        img = nvg_.create_image_from_handle(cur_frame_.texture, cur_frame_.width,
+                                            cur_frame_.height, 0);
+        PicSlot& slot = pic_slots_[pic_next_];
+        pic_next_ = (pic_next_ + 1) % kPicSlots;
+        if (slot.img != 0) nvg_.delete_image(slot.img);
+        slot.img = img;
+        slot.tex = cur_frame_.texture;
+        slot.w = cur_frame_.width;
+        slot.h = cur_frame_.height;
+        if (img == 0)
+          FR_LOG_ERROR("[GST] 视频纹理注册失败 tex={} {}x{}", cur_frame_.texture,
+                       cur_frame_.width, cur_frame_.height);
+        else
+          FR_LOG_INFO("[GST] 视频纹理就绪 tex={} {}x{}", cur_frame_.texture,
+                      cur_frame_.width, cur_frame_.height);
+        // ★d557：GstGL 出来的纹理 WRAP 是 GL 默认的 GL_REPEAT。nvg 的 image pattern
+        // 一旦把 UV 采到 [0,1] 之外（cover/zoom/尺寸切换的瞬时帧），就会平铺出重复
+        // 画面（真机：AirPlay 1080p 镜像画面上下各糊一条彩色带）。压成 CLAMP_TO_EDGE：
+        // GstGL 自己只用 [0,1] 采样，不受影响；越界只会取边缘像素，不会再糊一条画面。
+        glBindTexture(GL_TEXTURE_2D, cur_frame_.texture);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        // FR_DBG_TEX：纹理契约核对。整屏纯色（尤其暗红=R8 luma 当 RGBA 采样）时，
+        // 用实际 GL 对象的尺寸/内部格式/首像素判断是"共享上下文没共享到"还是
+        // "采样了单通道平面"。只在新纹理名首次注册时打，不拖帧率。
+        if (std::getenv("FR_DBG_TEX") != nullptr) {
+          GLint tw = 0, th = 0, ifmt = 0;
+          glBindTexture(GL_TEXTURE_2D, cur_frame_.texture);
+          glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &tw);
+          glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &th);
+          glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_INTERNAL_FORMAT, &ifmt);
+          FR_LOG_INFO("[TEX] id={} 是纹理={} 实际={}x{} 内部格式=0x{:04x}",
+                      cur_frame_.texture, glIsTexture(cur_frame_.texture) ? 1 : 0, tw, th,
+                      ifmt);
+        }
+      }
+      pic_img_ = img;
+      pic_tex_ = cur_frame_.texture;
+      pic_w_ = cur_frame_.width;
+      pic_h_ = cur_frame_.height;
+      // 几何：舞台（逻辑像素，已扣顶栏）→ 目标矩形。纯函数，可离线对拍。
+      const VideoGeometry g = player_.geometry();
+      FitInput fin;
+      fin.stage_w = w;
+      fin.stage_h = stage_h;
+      fin.video_w = cur_frame_.width;
+      fin.video_h = cur_frame_.height;
+      fin.mode = g.fit_mode;
+      fin.zoom = g.zoom;
+      fin.pan_x = g.pan_x;
+      fin.pan_y = g.pan_y;
+      const FitRect r = fit_rect(fin);
+      video_x_ = r.x;
+      video_y_ = r.y;
+      video_w_ = r.w;
+      video_h_ = r.h;
+      have_src = pic_img_ != 0;
+    }
+  } else {
+    // 停播 / 清空 URI：纹理由管线销毁，句柄缓存必须同步作废，否则下一段媒体
+    // 若复用同名纹理会拿到过期包装（nvg 只存句柄号，无法自检）。
+    bool any = false;
+    for (PicSlot& s : pic_slots_) {
+      if (s.img != 0) {
+        nvg_.delete_image(s.img);
+        s = PicSlot{};
+        any = true;
       }
     }
-    have_src = pic_img_ != 0;
+    if (any || pic_img_ != 0) {
+      pic_img_ = 0;
+      pic_tex_ = 0;
+      pic_w_ = pic_h_ = 0;
+      cur_frame_ = VideoFrame{};
+    }
   }
 
   // —— ② UI 路径：合成到 app_fbo_（d60：窗口内容唯一真值）——
-  pump_mpv_acc_ += (mono_now() - mpv_t0_) * 1000.0;  // ★d320：mpv 渲染段累计
-  if ((mono_now() - mpv_t0_) * 1000.0 > pump_mpv_max_)
-    pump_mpv_max_ = (mono_now() - mpv_t0_) * 1000.0;
+  pump_dec_acc_ += (mono_now() - dec_t0_) * 1000.0;  // ★d320：解码段累计
+  if ((mono_now() - dec_t0_) * 1000.0 > pump_dec_max_)
+    pump_dec_max_ = (mono_now() - dec_t0_) * 1000.0;
   // v0.4.0 d56：full = 整窗路径（clip=nullptr，行为同 v0.3.1）；
   // partial = 区域路径：脏区并集 bbox（P0/P1 单矩形，见 damage.h damage_bbox）
   // → GL scissor（物理像素）+ nvgScissor（逻辑像素）双裁剪 → **只清脏区**（半透明
@@ -1358,7 +1448,8 @@ void RenderLoop::frame(double now) {
       vin.btns.press[kBtnClipPlay] = vin.btns.press[kBtnClipIgnore] = 0.f;
     }
   }
-  const BarHit bh = bar_hit(nvg_.ctx(), theme_, (float)w, (float)h, snap, vin, snap.has_session);
+  const BarHit bh =
+      bar_hit(nvg_.ctx(), theme_, (float)w, (float)h, snap, vin, snap.has_session, &geom_now);
   // —— d45：右键菜单条目表 + 布局（每帧重算；命中与绘制共用同一份几何）——
   // v0.6.1 d346：16 → 24（缩放四档 + 分隔线入菜单后满员 18；与 CtxMenuLayout
   // 的 ys[24]/sep[24] 成对扩容，两处必须同改）。
@@ -1437,6 +1528,10 @@ void RenderLoop::frame(double now) {
     // 真值 = player.fit_mode 持久偏好，勾选 = fit_mode_ 镜像）。
     ctx_items[ctx_n++] = {tr(i18n::StrId::CtxFitMode), CtxAction::FitModeMenu, true,
                           false, false, true};
+    // d610：音频波纹二级子菜单父条目（关闭 + 六型；真值 = player.visualizer，
+    // 勾选 = visualizer_ 镜像；默认 1 环形脉冲）。
+    ctx_items[ctx_n++] = {tr(i18n::StrId::CtxVisualizer), CtxAction::VisualizerMenu, true,
+                          false, false, true};
     // d501：全屏位原是「停止」（d159），随播放控制条目一并撤出；「退出」（关应用）仍
     // 只在窗口模式给（d159 防误触：全屏看不到标题栏关闭键），全屏下菜单至此结束。
     if (!in.fullscreen) {
@@ -1458,7 +1553,7 @@ void RenderLoop::frame(double now) {
     auto build_sub_items = [&](CtxAction parent) {
       int sn = 0;
       if (parent == CtxAction::DecodeMenu) {
-        // d353：解码四档（勾选 = hwdec_mode_ 镜像；与 mpv_bridge 的模式表一一对应）
+        // d353：解码四档（勾选 = hwdec_mode_ 镜像；与 GstPlayer 的模式表一一对应）
         // ★d432：挂起档 = 未勾选 + 后缀「（下次生效）」；只可能命中一档，
         //   故单个缓冲 ctx_decode_item_label_ 足够（每帧重建、同帧使用）。
         auto decode_label = [&](i18n::StrId id, int mode) -> const char* {
@@ -1507,6 +1602,16 @@ void RenderLoop::frame(double now) {
                            true, true, fit_mode_ == 2};
         sub_items[sn++] = {tr(i18n::StrId::FitModeStretch), CtxAction::FitModeStretch,
                            true, true, fit_mode_ == 3};
+      } else if (parent == CtxAction::VisualizerMenu) {
+        // d610：音频波纹（关闭 + 六型；勾选 = visualizer_ 镜像，真值 player.visualizer）
+        const int vt = visualizer_.load(std::memory_order_acquire);
+        sub_items[sn++] = {tr(i18n::StrId::VizOff), CtxAction::VizOff, true, true, vt == 0};
+        sub_items[sn++] = {tr(i18n::StrId::VizRings), CtxAction::VizRings, true, true, vt == 1};
+        sub_items[sn++] = {tr(i18n::StrId::VizBars), CtxAction::VizBars, true, true, vt == 2};
+        sub_items[sn++] = {tr(i18n::StrId::VizPulse), CtxAction::VizPulse, true, true, vt == 3};
+        sub_items[sn++] = {tr(i18n::StrId::VizDots), CtxAction::VizDots, true, true, vt == 4};
+        sub_items[sn++] = {tr(i18n::StrId::VizRipple), CtxAction::VizRipple, true, true, vt == 5};
+        sub_items[sn++] = {tr(i18n::StrId::VizGlow), CtxAction::VizGlow, true, true, vt == 6};
       }
       sub_n = sn;
     };
@@ -1719,7 +1824,7 @@ void RenderLoop::frame(double now) {
             channel_.post_intent({UiIntent::Kind::WindowZoom, 500.0});
             break;
           // 右键菜单「画面缩放」七档：post VideoZoom 意图（value = 百分比），
-          // 主线程 set_video_zoom 执行（clamp 50–500 → mpv video-zoom → OSD kind6），
+          // 主线程 set_video_zoom 执行（clamp 50–500 → 后端 zoom → OSD kind6），
           // 勾选经 set_video_zoom → render.set_video_zoom_pct 回推后自然对齐。
           case CtxAction::VZoom50:
             channel_.post_intent({UiIntent::Kind::VideoZoom, 50.0});
@@ -1774,6 +1879,35 @@ void RenderLoop::frame(double now) {
           case CtxAction::FitModeStretch:
             fit_mode_ = 3;
             channel_.post_intent({UiIntent::Kind::FitMode, 3.0});
+            break;
+          // d610：音频波纹（本帧翻转勾选镜像 + post Visualizer 意图；主线程落盘）
+          case CtxAction::VizOff:
+            visualizer_ = 0;
+            channel_.post_intent({UiIntent::Kind::Visualizer, 0.0});
+            break;
+          case CtxAction::VizRings:
+            visualizer_ = 1;
+            channel_.post_intent({UiIntent::Kind::Visualizer, 1.0});
+            break;
+          case CtxAction::VizBars:
+            visualizer_ = 2;
+            channel_.post_intent({UiIntent::Kind::Visualizer, 2.0});
+            break;
+          case CtxAction::VizPulse:
+            visualizer_ = 3;
+            channel_.post_intent({UiIntent::Kind::Visualizer, 3.0});
+            break;
+          case CtxAction::VizDots:
+            visualizer_ = 4;
+            channel_.post_intent({UiIntent::Kind::Visualizer, 4.0});
+            break;
+          case CtxAction::VizRipple:
+            visualizer_ = 5;
+            channel_.post_intent({UiIntent::Kind::Visualizer, 5.0});
+            break;
+          case CtxAction::VizGlow:
+            visualizer_ = 6;
+            channel_.post_intent({UiIntent::Kind::Visualizer, 6.0});
             break;
           // d421：LanguageZh/En 激活分支已随右键语言子菜单撤除——语言切换只走
           // 系统托盘勾选组（main 侧 on_menu_action id 20/21 → apply_language）。
@@ -1873,27 +2007,41 @@ void RenderLoop::frame(double now) {
   }
 
   // —— 画面贴图（圆角内落地，四角保持透明）——
-  // nvgImagePattern 的 w/h = "采样纹理的哪个区域"，这里给**纹理容量**（pic_w_/pic_h_ =
-  // alloc 尺寸）：纹理容量 == FBO 容量（同一张纹理），采样区域给满才不会被
-  // GL_LINEAR 把边界外/未渲染的像素混进来。
+  // nvgImagePattern 的 w/h = "采样纹理的哪个区域"，这里给**视频矩形**（fit_math 输出）。
   //
-  // ⚠️ 这里**不翻**，也不需要翻（d18 用四象限图实测确认）。
-  // 历史教训：这段代码先后试过三种翻转写法，全是错的 ——
-  //   a. NVG_IMAGE_FLIPY：枢轴取自 frag->extent[1] * 0.5f（nanovg_gl.h），
-  //      隐含要求"pattern 的 h == 注册图像高"，条件一变就静默失效（d17 的镜像）；
-  //   b. nvgImagePattern(cy=+pic_h, h=-pic_h)：nanovg 内部对 paint->xform 取了**逆**
-  //      （nanovg_gl.h: nvgTransformInverse → xformToMat3x4），由 pt=(inv(xform)·fpos)/extent
-  //      得 pt.y = (y - cy)/h = 1 - y/h → 实际是**上下翻**，于是画面镜像；
-  //   c. nvgImagePattern(cy=-pic_h, h=-pic_h)：pt.y = -y/h - 1 ∈ [-2,-1]，
-  //      全落在纹理外 → 只显示纹理的上半（下半屏糊成上半屏复制）。
-  //
-  // 结论：mpv 渲染进 FBO 的内容**已经是 nanovg 采样所需的朝向**
-  // （根本原因：FBO 纹理原点在左下，而 nanovg 的 v 轴约定与之相容），
-  // 直接用默认 pattern（cx=cy=0、extent 取正数）即可，任何额外翻转都是错的。
-  // 本式有离线护栏：tools/flip_math_check.py（该脚本已按"禁止翻转"重写判定）。
+  // ⚠️ 这里**不翻**。M1b 换 GstGL 后曾按「GL 纹理自下而上」假设写成
+  // `nvgImagePattern(cy=ry+rh, h=-rh)`，2026-11-29 用带 "TOP-LEFT" 文字的定向素材
+  // 实测为**上下镜像**（文字跑到画面底部）；改回默认正高度后与参考帧逐像素同向。
+  // 结论：gstgl 产出的 GLMemory 纹理在 nanovg 的 v 轴约定下已是正向，任何翻转都是错的。
+  // 历史教训（mpv 时代的 d18 记录同样适用）：NVG_IMAGE_FLIPY、负高度、负 cy 三种写法
+  // 都会静默镜像，且很难从画面上看出（对称内容/黑边会骗人）。护栏：定向素材
+  // media/marker2.mp4（左上角 "TOP-LEFT"）+ tools/gst_probe 参考帧对拍。
+  // ★d581：**播放态必须始终有不透明舞台底色**，与"有没有视频帧"无关。
+  // 视频分支内部本来就会铺同一层 stageBg（见下，d128）；但那条路径的门是
+  // `have_src`（拿到纹理）。声音投送（AirPlay 纯音频 ct=2 / 只有音频轨的会话）里
+  // picture_ready 已经是真、会话在播，却**永远没有视频帧** ⇒ 舞台区域一个像素都没画。
+  // 本应用是每像素 alpha 的半透明自绘窗（帧首 glClearColor(0,0,0,0)），
+  // 未绘制的像素 alpha=0 ⇒ 渲染区直接"消失"、透出桌面（真机 11:58 纯音频会话实测）。
+  // 这里只补"没有纹理"那条路径，避免与视频分支重复铺一层。
+  if (has_picture && !(have_src && pic_w_ > 0 && pic_h_ > 0)) {
+    nvgBeginPath(nvg_.ctx());
+    if (frame_rad > 0.5f)
+      nvgRoundedRect(nvg_.ctx(), 0, 0, (float)w, (float)h, frame_rad);
+    else
+      nvgRect(nvg_.ctx(), 0, 0, (float)w, (float)h);
+    nvgFillColor(nvg_.ctx(), theme_.stageBg);
+    nvgFill(nvg_.ctx());
+
+    // d610：纯音频会话（有画面但永远没有视频纹理）→ 在舞台层画音频波纹。
+    // 有视频纹理的会话走下面的视频分支，不会经过这里；类型 0 = 用户显式关闭。
+    // ★d623：画中画（pip_mode_）由 2161 的 PiP 分支负责（那里会盖掉整窗内容），
+    //   此处跳过，避免同一帧画两遍。
+    if (!pip_mode_) draw_viz();
+  }
+
   if (have_src && pic_w_ > 0 && pic_h_ > 0) {
     // d128：先铺一层**不透明舞台底色**，再叠视频纹理。
-    // 为什么必须有这层：纹理是"整窗铺开一张图"，而 mpv 只填**视频矩形** ——
+    // 为什么必须有这层：纹理是"整窗铺开一张图"，而旧内核只填**视频矩形** ——
     // letterbox 的竖边/黑边按定义不画 ⇒ 那些像素 alpha=0；本应用是半透明自绘窗，
     // 不铺底就直接透出桌面（真机实测：窗口左右两条露出壁纸）。
     // 待机态本来就有这层（empty_state.cpp 用 stageBg 铺满整窗），有画面时漏了。
@@ -1912,7 +2060,7 @@ void RenderLoop::frame(double now) {
     // d209：视频区**不再做四边内缩**。`stageInset`（内嵌浮卡）会在四个方向都留出舞台底色，
     // 违反"至少两个方向满屏"的硬性要求（用户实测全屏时四边皆不满）。这里强制 inset=0：
     //   · cover ⇒ 四边满；contain ⇒ letterbox 只占一条轴，另一条轴满 —— 恒 ≥2 边满。
-    // 留边底色仍由 mpv `background-color`（= 皮肤 stageBg，d197）负责，视觉上仍是"电影条"。
+    // 留边底色由 skin stageBg（d197）负责，视觉上仍是"电影条"。
     const float inset = 0.0f;
     (void)theme_.layout.stageInset;  // 保留 token（未来若做"按轴内缩"再启用）
     const bool inset_stage = inset > 0.5f;
@@ -1932,8 +2080,41 @@ void RenderLoop::frame(double now) {
                             vrad, vrad);
     else
       nvgRect(nvg_.ctx(), vx, vy, vw, vh);
-    nvgFillPaint(nvg_.ctx(), nvgImagePattern(nvg_.ctx(), vx, vy, vw, vh, 0, pic_img_, 1.0f));
-    nvgFill(nvg_.ctx());
+    // 采样矩形 = fit_math 算出的目标矩形（可能超出舞台：cover 的超出部分由路径裁掉）。
+    // 正高度（默认 pattern）：gstgl 纹理已是 nanovg 所需朝向（2026-11-29 定向素材实测）。
+    const float rx = video_x_;
+    const float ry = stage_top + video_y_;
+    const float rw = video_w_;
+    const float rh = video_h_;
+    if (rw > 0.5f && rh > 0.5f) {
+      if (dbg_video_map_) {
+        static float lw = -1, lh = -1, lrw = -1, lrh = -1;
+        static int lfw = -1, lfh = -1, lvw = -1, lvh = -1;
+        if (lw != w || lh != stage_h || lrw != rw || lrh != rh || lfw != fb_w || lfh != fb_h ||
+            lvw != pic_w_ || lvh != pic_h_) {
+          lw = (float)w; lh = (float)stage_h; lrw = rw; lrh = rh;
+          lfw = fb_w; lfh = fb_h; lvw = pic_w_; lvh = pic_h_;
+          FR_LOG_INFO("[GST] 贴图映射 logical={}x{} stage_h={} fb={}x{} px_ratio={:.2f} tex={} rect=({:.1f},{:.1f},{:.1f},{:.1f})",
+                      w, h, stage_h, fb_w, fb_h, px_ratio, pic_tex_, rx, ry, rw, rh);
+        }
+      }
+      // ★d557：只画「视频矩形 ∩ 舞台」这块。cover/zoom 时视频矩形会超出舞台，
+      // 而 GstGL 纹理的 WRAP 是 GL 默认的 GL_REPEAT —— 超出 [0,1] 的 UV 会把纹理
+      // 再糊一遍，真机表现就是「画面外的上下/左右条带依旧有颜色」（AirPlay 1080p
+      // 镜像实测：顶条、底条各糊出一条压缩过的画面）。贴图案坐标系锚在视频矩形，
+      // 采样范围由 scissor 与舞台路径同时约束。
+      const float ix0 = std::max(vx, rx);
+      const float iy0 = std::max(vy, ry);
+      const float ix1 = std::min(vx + vw, rx + rw);
+      const float iy1 = std::min(vy + vh, ry + rh);
+      if (ix1 > ix0 + 0.5f && iy1 > iy0 + 0.5f) {
+        nvgSave(nvg_.ctx());
+        nvgIntersectScissor(nvg_.ctx(), ix0, iy0, ix1 - ix0, iy1 - iy0);
+        nvgFillPaint(nvg_.ctx(), nvgImagePattern(nvg_.ctx(), rx, ry, rw, rh, 0, pic_img_, 1.0f));
+        nvgFill(nvg_.ctx());
+        nvgRestore(nvg_.ctx());
+      }
+    }
 
     if (inset_stage && theme_.stageBorder.a > 0.003f && theme_.layout.borderWidth > 0.01f) {
       nvgBeginPath(nvg_.ctx());
@@ -1945,6 +2126,13 @@ void RenderLoop::frame(double now) {
       nvgStrokeWidth(nvg_.ctx(), theme_.layout.borderWidth);  // d198：宽度统一走 token
       nvgStroke(nvg_.ctx());
     }
+  }
+
+  // 本帧视频层画完 → 归还样本，GstGL 的 buffer pool 立刻可复用
+  // （不还就会卡住上游，appsrc/解码线程在 frame_in_use_ 上等 40ms 后丢帧）。
+  if (frame_in_use_) {
+    player_.release_frame();
+    frame_in_use_ = false;
   }
 
   // —— UI 叠加 ——
@@ -1975,18 +2163,31 @@ void RenderLoop::frame(double now) {
     force_dirty_.store(true, std::memory_order_release);
     wake();
   };
+  // ★d625：音频/视频判定 == 是否该显示波纹（用户定则：同一条件，不另立真值）。
+  //   没有视频纹理但会话在播 ⇒ 纯音频（画波纹、徽章「AirPlay 音频」）；
+  //   有视频纹理 ⇒ 视频（不画波纹、徽章「AirPlay 视频」）。
+  const bool audio_only_now = has_picture && !(have_src && pic_w_ > 0 && pic_h_ > 0);
+  in.audio_only = audio_only_now;
+  vin.audio_only = audio_only_now;  // vin 是 in 的副本（1414），绘制用 vin
+
   if (pip_mode_) {
     // 画中画：有画面时只有画面；待机态给小窗专用缩小版内容（底色 + 设备名 + 等待投屏）
-    if (!have_src)
-      draw_standby_mini(nvg_.ctx(), theme_, (float)w, (float)h, friendly_name_.c_str(), clip);
+    // ★d623：纯音频会话（has_picture 但无视频纹理）改画波纹 —— 待机小窗会盖掉它。
+    if (!have_src) {
+      if (has_picture)
+        draw_viz();
+      else
+        draw_standby_mini(nvg_.ctx(), theme_, (float)w, (float)h, friendly_name_.c_str(), clip);
+    }
   } else if (has_picture) {
-    draw_player_view(nvg_.ctx(), theme_, (float)w, (float)h, snap, vin, cb, thumb_img, clip);
+    draw_player_view(nvg_.ctx(), theme_, (float)w, (float)h, snap, vin, cb, thumb_img, clip,
+                     &geom_now);
   } else {
     draw_empty_state(nvg_.ctx(), theme_, (float)w, (float)h, friendly_name_.c_str(), snap, vin,
                      cb, clip);
   }
 
-  // —— mpv 信息整包：2Hz 一次（d310 提出门控：标题栏硬/软解徽章无开关，有会话即查；
+  // —— 媒体信息整包：2Hz 一次（d310 提出门控：标题栏硬/软解徽章无开关，有会话即查；
   // 三合一与旧视频帧率徽章共用同一次查询，d45）——
   if (!pip_mode_ && (show_info_ || show_video_fps_ || snap.has_session) &&
       now - media_at_ > 0.5) {
@@ -2004,6 +2205,8 @@ void RenderLoop::frame(double now) {
     media_.hwname = st.hwdec_name;
     // ★d432：解码勾选真值改由帧顶部 active_hwdec_mode + hwdec-current("no")
     // 回读，此处只更新徽章数据源（原「非 no 无法区分后端」的猜测已废弃）。
+    // d569：数据刷新后同步重建徽章文本（2Hz，绘制段不再每帧拼字符串）。
+    if (show_info_) rebuild_info_rows();
   }
 
   // —— d44/d45 → d146 R5 常驻徽章（叠在视频/舞台左上角，画中画小窗不画）——
@@ -2034,14 +2237,26 @@ void RenderLoop::frame(double now) {
       }
       fps_last_draw_ = now;
     }
-    // mpv 信息整包查询已提出门控（d310：见上方独立段，标题栏徽章共用 media_）
+    // 媒体信息整包查询已提出门控（d310：见上方独立段，标题栏徽章共用 media_）
     const float px = L.badgeOriginX;
     const float py = in.fullscreen ? L.badgeOriginYFs : L.topBarH + L.badgeOriginYWin;
+    float yy = py;
+    auto badge = [&](const char* s) {
+      const float bw = text_width_cached(nvg_.ctx(), L.badgeFont, s) + L.badgePadX * 2;
+      const float bh = L.badgeFont + L.badgePadY * 2;
+      rounded_rect(nvg_.ctx(), px, yy, bw, bh, L.badgeRadius, theme_.badgeBg);
+      text(nvg_.ctx(), theme_, px + L.badgePadX, yy + bh * 0.5f, L.badgeFont,
+           theme_.badgeText, s);
+      yy += bh + L.badgeRowGap;
+    };
     if (show_info_) {
-      // 行文本（取不到的字段显示 "-" 不猜；音频行任一字段有值即画）
-      char r1[64], r2[160], r3[160];
-      const char* rows[3] = {r1, r2, r3};
-      int rows_n = 0;
+      // d569：r2/r3 走 2Hz 缓存（重建见 rebuild_info_rows），只有 r1 含实时 UI fps、
+      // 必须每帧重建 —— 仍是栈缓冲，零堆分配。
+      if (info_rows_cached_ == 0 || info_lang_cached_ != static_cast<int>(i18n::lang()))
+        rebuild_info_rows();
+      char r1[64];
+      const char* rows[3] = {r1, info_r2_, info_r3_};
+      int rows_n = 1;
       char v[24] = "--";
       if (media_.vfps > 0) snprintf(v, sizeof(v), "%.1f", media_.vfps);
       char u[24] = "--";
@@ -2050,80 +2265,12 @@ void RenderLoop::frame(double now) {
       else if (fps_ema_ > 0)
         snprintf(u, sizeof(u), "%.1f", fps_ema_);
       snprintf(r1, sizeof(r1), "video %s|ui %s", v, u);
-      rows_n = 1;
-      auto f1 = [](double x) {
-        char t[32];
-        snprintf(t, sizeof(t), "%.1f", x);
-        return std::string(t);
-      };
-      if (media_.w > 0) {
-        std::string s = tr(i18n::StrId::InfoResolution) + std::to_string(media_.w) +
-                        "×" + std::to_string(media_.h);
-        s += tr(i18n::StrId::InfoVideoCodec);
-        s += media_.vcodec.empty() ? "-" : media_.vcodec;
-        if (media_.vbr > 0)
-          s += tr(i18n::StrId::InfoBitrate) + f1((double)media_.vbr / 1e6) + "Mbps";
-        else
-          s += tr(i18n::StrId::InfoBitrateNone);
-        if (!media_.hwname.empty()) {
-          if (media_.hwname == "no")
-            s += tr(i18n::StrId::InfoSwDecode);
-          else
-            s += tr(i18n::StrId::InfoHwDecode) + media_.hwname;
-        }
-        snprintf(r2, sizeof(r2), "%s", s.c_str());
-        rows_n = 2;
-        if (!media_.acodec.empty() || media_.asr > 0 || media_.ach > 0 ||
-            media_.abr > 0) {
-          std::string a = tr(i18n::StrId::InfoAudio);
-          a += media_.acodec.empty() ? "-" : media_.acodec;
-          a += tr(i18n::StrId::InfoSampleRate);
-          if (media_.asr > 0) {
-            char t[32];
-            snprintf(t, sizeof(t), "%gkHz", media_.asr / 1000.0);
-            a += t;
-          } else {
-            a += "-";
-          }
-          a += tr(i18n::StrId::InfoChannels);
-          a += media_.ach > 0 ? std::to_string(media_.ach) : std::string("-");
-          a += tr(i18n::StrId::InfoBitrate);
-          if (media_.abr > 0) {  // 文本从量化值派生（kbps 整数；mpv audio-bitrate 会抖）
-            char t[32];
-            snprintf(t, sizeof(t), "%lldkbps",
-                     std::llround((double)media_.abr / 1000.0));
-            a += t;
-          } else {
-            a += "-";
-          }
-          snprintf(r3, sizeof(r3), "%s", a.c_str());
-          rows_n = 3;
-        }
-      }
-      // d149 用户改稿：每行一条 —— 独立胶囊纵向堆叠（节奏与旧逐条徽章一致：
-      // 条高 font+2*padY、间距 6px），文本与显隐规则不变
-      float yy = py;
-      auto badge = [&](const char* s) {
-        const float bw = text_width(nvg_.ctx(), L.badgeFont, s) + L.badgePadX * 2;
-        const float bh = L.badgeFont + L.badgePadY * 2;
-        rounded_rect(nvg_.ctx(), px, yy, bw, bh, L.badgeRadius, theme_.badgeBg);
-        text(nvg_.ctx(), theme_, px + L.badgePadX, yy + bh * 0.5f, L.badgeFont,
-             theme_.badgeText, s);
-        yy += bh + L.badgeRowGap;
-      };
+      if (info_rows_cached_ >= 2) rows_n = 2;
+      if (info_rows_cached_ >= 3) rows_n = 3;
       for (int i = 0; i < rows_n; ++i) badge(rows[i]);
     } else {
       // 旧诊断路径：逐条胶囊（视频帧率 / UI 帧率），格式与 v0.4.0 一致
       char buf[48];
-      float yy = py;
-      auto badge = [&](const char* s) {
-        const float bw = text_width(nvg_.ctx(), L.badgeFont, s) + L.badgePadX * 2;
-        const float bh = L.badgeFont + L.badgePadY * 2;
-        rounded_rect(nvg_.ctx(), px, yy, bw, bh, L.badgeRadius, theme_.badgeBg);
-        text(nvg_.ctx(), theme_, px + L.badgePadX, yy + bh * 0.5f, L.badgeFont,
-             theme_.badgeText, s);
-        yy += bh + L.badgeRowGap;
-      };
       if (show_video_fps_) {
         if (media_.vfps > 0) {
           char nb[32];
@@ -2279,7 +2426,10 @@ void RenderLoop::frame(double now) {
 
   // —— d43：记录本帧基准（下一帧脏判定用；in 整份存，比较时才清零易变字段）——
   last_in_key_ = in;
-  last_snap_ = snap;
+  if (last_snap_ver_ != snap_ver_seen_) {  // d562：版本没变就不重复整份拷贝
+    last_snap_ = snap;
+    last_snap_ver_ = snap_ver_seen_;
+  }
   last_hover_key_ = hover_key;  // d51：悬停目标基准（坐标变化的裁决依据）
   // d59：区域存档（下一帧差集归因基准）。ctx_menu 面板矩形在此补填 —— ctx_lay
   // 在出帧路径算出，菜单开着期间几何固定（锚点定死），下一帧归因直接消费。
@@ -2345,11 +2495,10 @@ void RenderLoop::frame(double now) {
     end_frame(nvg_.ctx());
   }
   window_.swap_buffers();
-  // mpv 官方要求：每次 render 后成对调用，否则内部同步退化
-  player_.report_swap();
+  // 旧内核时代这里要成对 report_swap；GStreamer 后端自行管理 buffer pool，无需回报。
 
   // ★d320：渲染泵帧成本按秒聚合 —— 卡顿归因 instrumentation。整帧耗时 = 闸门
-  //   放行到 swap（mpv 渲染 + nanovg 全场景 + blit + swap + DWM）；mpv 段单独
+  //   放行到 swap（视频渲染 + nanovg 全场景 + blit + swap + DWM）；视频段单独
   //   计量。4K 高动态流下 avg/max 超过帧间隔（~40ms@25fps）即为显示泵过载。
   {
     const double now_end = mono_now();
@@ -2360,11 +2509,11 @@ void RenderLoop::frame(double now) {
     if (pump_log_at_ == 0.0) pump_log_at_ = now_end;
     if (now_end - pump_log_at_ >= 1.0) {
       FR_LOG_INFO(
-          "[渲染泵] 帧数={} 整帧 avg={:.1f}ms max={:.1f}ms | mpv段 avg={:.1f}ms "
+          "[渲染泵] 帧数={} 整帧 avg={:.1f}ms max={:.1f}ms | 解码段 avg={:.1f}ms "
           "max={:.1f}ms（整帧>40ms 追不上实时）",
           pump_n_, pump_total_acc_ / pump_n_, pump_total_max_,
-          pump_n_ ? pump_mpv_acc_ / pump_n_ : 0.0, pump_mpv_max_);
-      pump_total_acc_ = pump_total_max_ = pump_mpv_acc_ = pump_mpv_max_ = 0.0;
+          pump_n_ ? pump_dec_acc_ / pump_n_ : 0.0, pump_dec_max_);
+      pump_total_acc_ = pump_total_max_ = pump_dec_acc_ = pump_dec_max_ = 0.0;
       pump_n_ = 0;
       pump_log_at_ = now_end;
     }

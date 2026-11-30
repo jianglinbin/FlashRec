@@ -89,6 +89,14 @@ enum class StrId : int {
   CtxWindowSize,    // 窗口大小（子菜单父条目；子条目为纯数字档位不翻译）
   CtxVideoZoom,     // 画面缩放（子菜单父条目；子条目为纯数字档位不翻译）
   CtxFitMode,       // d426：画面填充（子菜单父条目；子条目 = FitMode* 模式名）
+  CtxVisualizer,    // d610：音频波纹（子菜单父条目；子条目 = Viz* 类型名）
+  VizOff,           // d610：关闭
+  VizRings,         // d610：环形脉冲
+  VizBars,          // d610：频谱柱
+  VizPulse,         // d610：呼吸圆
+  VizDots,          // d610：点阵律动
+  VizRipple,        // d610：网格涟漪
+  VizGlow,          // d610：舞台光晕
   CtxLanguage,      // 语言（子菜单父条目）
   CtxStop,          // 停止（d501 撤出右键菜单，键与枚举保留）
   CtxExit,          // 退出
@@ -129,7 +137,7 @@ enum class StrId : int {
   UpdDlgTitleAvailableFmt,  // "发现新版本 v{}" / "Update v{} available"
   UpdDlgTitleChecking,      // 正在检查更新
   UpdDlgTitleDownloading,   // 正在下载更新
-  UpdDlgTitleUpToDate,      // 已是最新版本（弹窗标题）
+  UpdDlgTitleUpToDateFmt,   // 已是最新版本 v{}（弹窗标题）
   UpdDlgTitleSkipped,       // 已跳过此版本
   UpdDlgTitleFailed,        // 更新失败
   UpdDlgTitleInstalling,    // 正在安装更新
@@ -171,7 +179,8 @@ enum class StrId : int {
   EmptyWaiting,  // 等待投屏（画中画小窗）
 
   // —— 徽章（player_view.cpp 顶栏常驻；i18n_check 扫描补全，d362）——
-  BadgeAirplay,     // AirPlay 投屏
+  BadgeAirplay,     // AirPlay 视频（镜像，d625 文案从「投屏」改为「视频」）
+  BadgeAirplayAudio,  // AirPlay 音频（纯音频会话，d624）
   BadgeDlna,        // DLNA 投屏
   BadgeSwDecode,    // 软解（徽章）
   BadgeHwFmt,       // "硬解 {}"（后接后端名，如 d3d11va）

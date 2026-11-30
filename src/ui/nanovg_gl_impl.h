@@ -9,7 +9,6 @@ class NanoVgGL {
   bool init();   // 需在有效 GL 上下文内调用
   void shutdown();
   NVGcontext* ctx() const { return ctx_; }
-  int font_regular() const { return font_regular_; }
 
   // 把外部 GL 纹理（如 mpv 渲染目标 FBO 的颜色附件）注册为 nanovg 图像。
   // 返回 nvgImagePattern 可用的图像句柄；内部强制 NVG_IMAGE_NODELETE，

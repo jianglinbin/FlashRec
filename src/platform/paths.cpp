@@ -29,27 +29,32 @@ static std::string exe_dir() {
   return pos == std::string::npos ? "." : p.substr(0, pos);
 }
 
-std::string app_data_dir() {
+// d569：环境变量读取（_dupenv_s 三段样板原在 app_data_dir / find_cjk_font /
+// update_cache_dir 各抄一份）；取不到返回空串。
+static std::string win_env(const char* name) {
   char* env = nullptr;
   size_t len = 0;
-  _dupenv_s(&env, &len, "APPDATA");
-  std::string base = env ? std::string(env) : std::string(".");
+  _dupenv_s(&env, &len, name);
+  std::string v = env ? env : "";
   free(env);
+  return v;
+}
+
+std::string app_data_dir() {
+  std::string base = win_env("APPDATA");
+  if (base.empty()) base = ".";
   std::replace(base.begin(), base.end(), '\\', '/');
   return base + "/FlashRec";
 }
 
 std::string find_cjk_font() {
-  char* windir = nullptr;
-  size_t len = 0;
-  _dupenv_s(&windir, &len, "WINDIR");
-  std::string w = windir ? windir : "C:\\Windows";
-  free(windir);
-  const char* candidates[] = {
-      "\\Fonts\\msyh.ttc",  "\\Fonts\\msyh.ttf",  "\\Fonts\\msyhbd.ttc",
-      "\\Fonts\\simhei.ttf", "\\Fonts\\simsun.ttc", "\\Fonts\\simhei.ttf",
+  std::string w = win_env("WINDIR");
+  if (w.empty()) w = "C:\\Windows";
+  static const char* const kCandidates[] = {
+      "\\Fonts\\msyh.ttc",   "\\Fonts\\msyh.ttf",  "\\Fonts\\msyhbd.ttc",
+      "\\Fonts\\simhei.ttf", "\\Fonts\\simsun.ttc",
   };
-  for (auto* rel : candidates) {
+  for (auto* rel : kCandidates) {
     std::string p = w + rel;
     if (fs::exists(p)) return p;
   }
@@ -114,12 +119,9 @@ std::string config_file() { return app_data_dir() + "/settings.json"; }
 
 std::string update_cache_dir() {
 #ifdef _WIN32
-  char* env = nullptr;
-  size_t len = 0;
-  _dupenv_s(&env, &len, "LOCALAPPDATA");
-  const bool has_local = env != nullptr && env[0] != '\0';
-  std::string base = has_local ? std::string(env) : app_data_dir();
-  free(env);
+  std::string base = win_env("LOCALAPPDATA");
+  const bool has_local = !base.empty();
+  if (!has_local) base = app_data_dir();
   std::replace(base.begin(), base.end(), '\\', '/');
   return has_local ? base + "/FlashRec/updates" : base + "/updates";
 #else
@@ -148,7 +150,9 @@ void set_env(const std::string& name, const std::string& value) {
 #else
   setenv(name.c_str(), value.c_str(), 1);
 #endif
-}void init() {
+}
+
+void init() {
   g_assets.clear();
   std::string ed = exe_dir();
   std::replace(ed.begin(), ed.end(), '\\', '/');
@@ -172,6 +176,25 @@ std::string asset_dir() {
     if (fs::exists(d)) return d;
   return g_assets.empty() ? "assets" : g_assets.front();
 }
+
+// GStreamer 插件目录：Windows 便携布局把插件放在 <exe>/lib/<rel>。
+// 找到即返回（main 在 gst_init 前注入 GST_PLUGIN_PATH_1_0）；找不到返回空，
+// 交给 GStreamer 自己的默认搜索（Linux 系统包 / 环境变量已设的开发者）。
+// d569：gst_plugin_dir / gst_gio_module_dir 原为两段同构代码，收敛到此。
+static std::string sibling_lib_dir(const fs::path& rel) {
+#if defined(_WIN32)
+  const fs::path dir = fs::path(asset_dir()).parent_path() / "lib" / rel;
+  std::error_code ec;
+  if (fs::is_directory(dir, ec)) return dir.string();
+#else
+  (void)rel;
+#endif
+  return {};
+}
+
+std::string gst_plugin_dir() { return sibling_lib_dir("gstreamer-1.0"); }
+
+std::string gst_gio_module_dir() { return sibling_lib_dir(fs::path("gio") / "modules"); }
 
 std::string asset_file(const std::string& rel) {
   std::string reln = rel;

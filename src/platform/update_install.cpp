@@ -6,6 +6,21 @@
 #include <iterator>
 #include <string>
 
+namespace fr::platform {
+
+const char* install_shape_name(InstallShape shape) {
+  switch (shape) {
+    case InstallShape::WindowsSetup: return "windows-setup";
+    case InstallShape::WindowsPortable: return "windows-portable";
+    case InstallShape::LinuxAppImage: return "linux-appimage";
+    case InstallShape::LinuxDeb: return "linux-deb";
+    case InstallShape::Unknown: return "unknown";
+  }
+  return "unknown";
+}
+
+}  // namespace fr::platform
+
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -208,16 +223,6 @@ bool launch_update_installer(InstallShape shape, const std::string& asset_path,
   return false;
 }
 
-const char* install_shape_name(InstallShape shape) {
-  switch (shape) {
-    case InstallShape::WindowsSetup: return "windows-setup";
-    case InstallShape::WindowsPortable: return "windows-portable";
-    case InstallShape::LinuxAppImage: return "linux-appimage";
-    case InstallShape::LinuxDeb: return "linux-deb";
-    case InstallShape::Unknown: return "unknown";
-  }
-  return "unknown";
-}
 
 }  // namespace fr::platform
 
@@ -367,16 +372,6 @@ bool launch_update_installer(InstallShape shape, const std::string& asset_path,
                          asset_path.c_str(), expected_sha256.c_str()});
 }
 
-const char* install_shape_name(InstallShape shape) {
-  switch (shape) {
-    case InstallShape::WindowsSetup: return "windows-setup";
-    case InstallShape::WindowsPortable: return "windows-portable";
-    case InstallShape::LinuxAppImage: return "linux-appimage";
-    case InstallShape::LinuxDeb: return "linux-deb";
-    case InstallShape::Unknown: return "unknown";
-  }
-  return "unknown";
-}
 
 }  // namespace fr::platform
 
@@ -393,16 +388,6 @@ bool portable_swap_supported() { return false; }
 bool launch_portable_swap(const std::string&) { return false; }
 bool deb_polkit_supported() { return false; }
 
-const char* install_shape_name(InstallShape shape) {
-  switch (shape) {
-    case InstallShape::WindowsSetup: return "windows-setup";
-    case InstallShape::WindowsPortable: return "windows-portable";
-    case InstallShape::LinuxAppImage: return "linux-appimage";
-    case InstallShape::LinuxDeb: return "linux-deb";
-    case InstallShape::Unknown: return "unknown";
-  }
-  return "unknown";
-}
 
 }  // namespace fr::platform
 #endif

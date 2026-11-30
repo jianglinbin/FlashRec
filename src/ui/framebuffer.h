@@ -34,8 +34,6 @@ class Framebuffer {
   int width() const { return w_; }
   int height() const { return h_; }
   // 已分配的纹理/FBO 容量。**渲染视线、mpv fbo.w/h、贴图采样区域都必须用它。**
-  int alloc_width() const { return alloc_w_; }
-  int alloc_height() const { return alloc_h_; }
 
  private:
   void create_storage(int aw, int ah);

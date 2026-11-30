@@ -66,6 +66,7 @@ struct UiIntent {
     VideoZoomReset,  // v0.6.1 d356：画面缩放复位 100%（Ctrl+中键；平移一并归零）
     VideoZoom,       // 右键菜单「画面缩放」档位（value = 百分比 50..500 整数）
     FitMode,         // d426：画面填充模式（右键子菜单；value = 0 自动/1 铺满/2 完整画面/3 拉伸）
+    Visualizer,      // d610：音频波纹类型（右键子菜单；value = 0 关 / 1..6 六型）
     LanguageChanged,  // v0.6.2 d362：UI 语言切换（右键语言子菜单；value = 0 zh-CN / 1 en-US）
     // —— v0.6.4 d460：自动更新弹窗（渲染线程点击 → 主线程执行）——
     UpdateInstall,     // 安装/更新并重启（按安装形态分发）

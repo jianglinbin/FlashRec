@@ -11,8 +11,8 @@
 #   bash tools/package_windows.sh --smoke        # 额外冒烟：解压后限时启动，再用 quit_app.py 优雅收掉
 #
 # 产物：dist/FlashRec-<ver>-win64.zip
-#       解压得到一个同名目录，内含 flashrec.exe + libmpv-2.dll + VC++ 运行库 + assets/，
-#       解压即用。
+#       解压得到一个同名目录，内含 flashrec.exe + GStreamer 运行期（依赖 dll +
+#       lib/gstreamer-1.0/ 插件白名单）+ VC++ 运行库 + assets/，解压即用。
 #       dist/FlashRec-<ver>-win64-setup.exe
 #       标准安装向导（默认免管理员权限），装完有开始菜单项 + 可选桌面快捷方式 +
 #       「添加/删除程序」卸载项。脚本模板 tools/installer_windows.iss，工具链 Inno Setup 6
@@ -27,7 +27,7 @@
 #   脚本仍显式传 -DFLASHREC_CONSOLE=OFF，作为"发布必须无控制台"的冗余保险。
 #
 # 为什么打包文件清单用 cmake --install，而不是手工 cp 三样：
-#   CMakeLists.txt 的 WIN32 分支已声明便携布局（exe + libmpv-2.dll + assets/），
+#   CMakeLists.txt 的 WIN32 分支已声明便携布局（exe + GStreamer 运行期 + assets/），
 #   安装规则是唯一真值；手工再罗列一份迟早和它漂移（加了新资源目录就会漏）。
 #
 # 依赖：除 MSVC/Ninja/CMake 外，压缩用 python（Git Bash 默认不带 zip 命令）；
@@ -100,6 +100,8 @@ CL="$FR_MSVC/bin/Hostx64/x64/cl.exe"
 [ -x "$CL" ] || die "cl.exe 不可用：$CL（MSVC 版本目录变了？改 tools/msvc_env.sh 的 _MSVC）"
 [ -x "$FR_RC" ] || die "rc.exe 不可用：$FR_RC"
 [ -x "$FR_MT" ] || die "mt.exe 不可用：$FR_MT"
+# dumpbin 在暂存后要用（子系统检查 + DLL 依赖闭包裁剪），提前解析
+DUMPBIN="$FR_MSVC/bin/Hostx64/x64/dumpbin.exe"
 
 # Win32 没有 pthread，pupnp 的 CMakeLists 用 find_package(PTHREADS4W) 找它 —— 必须把
 # 预编译安装前缀喂给 CMake，否则配置期直接死在 third_party/pupnp/CMakeLists.txt:228。
@@ -164,7 +166,16 @@ if [ "$DO_CLEAN" = 1 ]; then
 fi
 
 if [ "$SKIP_BUILD" = 0 ]; then
-  log "配置（Release + FLASHREC_CONSOLE=OFF —— 发布版必须无控制台窗口）"
+  # ★d628：本机 vcpkg 无 OpenSSL 时，AirPlay 复用 GStreamer SDK 内置 OpenSSL。
+  #   cmake/gstreamer.cmake 在 uxplay.cmake **之后** 才 include，靠它自动探测 GST_ROOT
+  #   来不及 —— 必须命令行显式传（CI 有 vcpkg 前缀，不受影响）。
+  GST_ARG=""
+  if [ -n "${GST_ROOT:-}" ] && [ -f "$GST_ROOT/include/openssl/ssl.h" ]; then
+    GST_ARG="-DGST_ROOT=$(win_path "$GST_ROOT")"
+  elif [ -f "$ROOT/third_party/gstreamer/1.0/msvc_x86_64/include/openssl/ssl.h" ]; then
+    GST_ARG="-DGST_ROOT=$(win_path "$ROOT/third_party/gstreamer/1.0/msvc_x86_64")"
+  fi
+  log "配置（Release + FLASHREC_CONSOLE=OFF —— 发布版必须无控制台窗口）${GST_ARG:+ [复用 GStreamer SDK OpenSSL]}"
   "$FR_CMAKE" -S "$(win_path "$ROOT")" -B "$(win_path "$BUILD_DIR")" -G Ninja \
         -DCMAKE_C_COMPILER="$CL" \
         -DCMAKE_CXX_COMPILER="$CL" \
@@ -175,6 +186,7 @@ if [ "$SKIP_BUILD" = 0 ]; then
         -DCMAKE_BUILD_TYPE=Release \
         -DFLASHREC_CONSOLE=OFF \
         -DFR_AIRPLAY=ON \
+        ${GST_ARG:+"$GST_ARG"} \
         >/dev/null \
     || die "cmake 配置失败（上面是它的原话）"
 
@@ -206,17 +218,35 @@ OUT="$DIST/$PKG_NAME.zip"
 rm -rf "$PKG_WORK"
 mkdir -p "$STAGE"
 
-log "按 WIN32 安装规则暂存（exe + libmpv-2.dll + assets/）"
+log "按 WIN32 安装规则暂存（exe + assets/ + GStreamer 运行期）"
 "$FR_CMAKE" --install "$(win_path "$BUILD_DIR")" --prefix "$(win_path "$STAGE")" >/dev/null \
   || die "cmake --install 失败"
+
+# ---- GStreamer 运行期裁剪 ----
+# SDK 的 bin/ 有 150MB+（全量 ffmpeg/cairo/dav1d…），我们只用其中一小部分。
+# 按 PE 依赖闭包裁掉没被 exe/插件间接引用的 DLL，把包体积拉回预期区间。
+if [ -f "$ROOT/tools/prune_runtime_deps.py" ] && [ -x "$DUMPBIN" ]; then
+  log "裁剪运行期 DLL（PE 依赖闭包）"
+  PY_P="${PY:-$(command -v python || true)}"
+  if [ -n "$PY_P" ]; then
+    "$PY_P" "$ROOT/tools/prune_runtime_deps.py" \
+        --root "$(win_path "$STAGE")" --dumpbin "$(win_path "$DUMPBIN")" \
+      || warn "DLL 裁剪失败，保留全量运行期（包会偏大）"
+  else
+    warn "没有 python，跳过 DLL 裁剪（包会偏大）"
+  fi
+fi
 
 # ---------------------------------------------------------------- 3. 自检：内容 + 子系统
 
 log "自检 1/2：内容齐备"
 missing=""
-for f in flashrec.exe flashrec_swap.exe libmpv-2.dll assets/default_settings.json \
+for f in flashrec.exe flashrec_swap.exe assets/default_settings.json \
          assets/scpd/AVTransport.xml assets/scpd/RenderingControl.xml \
-         assets/scpd/ConnectionManager.xml assets/icons/app_256.png; do
+         assets/scpd/ConnectionManager.xml assets/icons/app_256.png \
+         gstreamer-1.0-0.dll lib/gstreamer-1.0/gstcoreelements.dll \
+         lib/gstreamer-1.0/gstapp.dll lib/gstreamer-1.0/gstopengl.dll \
+         lib/gio/modules/gioopenssl.dll; do
   [ -e "$STAGE/$f" ] || missing="$missing $f"
 done
 [ -z "$missing" ] || die "暂存目录缺文件：$missing"
@@ -229,7 +259,7 @@ log "    内容齐备 ✔"
 
 # ---- 补 VC++ 运行库 ----
 # dumpbin /dependents 实测：flashrec.exe 只吃 MSVCP140 / VCRUNTIME140 / VCRUNTIME140_1
-# 这三个非系统 dll（libmpv-2.dll 是 MinGW 构建的、不吃 VC 运行库；api-ms-win-crt-* 是
+# 这三个非系统 dll（插件 dll 多为 MinGW 构建、不吃 VC 运行库；api-ms-win-crt-* 是
 # 系统 UCRT，不该进包）。Win10/11 一般自带，但精简系统 / LTSC 上可能没有 ⇒ 随包带上。
 # 刻意**不**捆绑 20MB 的官方 redist 安装器：三个 dll 共约 1MB，放在安装目录既不污染
 # 系统、也不会跟别的程序的 redist 打架。
@@ -254,7 +284,6 @@ fi
 # 关键检查：子系统必须是 Windows GUI。CUI 意味着用户双击会先弹控制台窗口。
 # FLASHREC_CONSOLE 现默认 OFF，这里仍实测，防止有人把它打开后发布（不能只看参数）。
 log "自检 2/2：PE 子系统"
-DUMPBIN="$FR_MSVC/bin/Hostx64/x64/dumpbin.exe"
 if [ -x "$DUMPBIN" ]; then
   sub="$(  "$DUMPBIN" /headers "$(win_path "$STAGE/flashrec.exe")" 2>/dev/null \
          | grep -iE 'subsystem \(' | head -1 || true)"
@@ -375,7 +404,7 @@ if [ "$DO_SMOKE" = 1 ]; then
   log "冒烟：限时启动 6s（应用是单实例的，先关掉别的实例才准；期间托盘会出现一下）"
   # ⚠️ 若在自动化/agent 宿主里跑，宿主可能在命令结束时回收后台子进程，导致这里数到 0 ——
   # 那是环境行为不是崩溃（判定崩溃请看有无新 .dmp，或看 exe 的 stdout：正常启动会打到
-  # "mpv render context 就绪"）。真实终端里不会有这个问题。
+  # "GStreamer GL 上下文挂接就绪"）。真实终端里不会有这个问题。
   ( cd "$STAGE" && ./flashrec.exe >/dev/null 2>&1 & ) || true
   sleep 6
   # 用 tasklist 数进程，不用 PowerShell —— 见上面压缩回退里的同一条理由。

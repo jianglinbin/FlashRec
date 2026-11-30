@@ -1,0 +1,500 @@
+﻿<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>鐜颁唬鍖栬棰戞挱鏀惧櫒</title>
+  <!-- 寮曞叆Tailwind CSS -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <!-- 寮曞叆Font Awesome鍥炬爣 -->
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+  <!-- 鑷畾涔塗ailwind閰嶇疆 -->
+  <script>
+    tailwind.config = {
+      theme: {
+        extend: {
+          colors: {
+            player: {
+              dark: '#0a0f1a',
+              bar: '#111827',
+              accent: '#38BDF8',
+              accent2: '#818cf8',
+              purple: '#6366f1'
+            }
+          }
+        }
+      }
+    }
+  </script>
+  <style type="text/tailwindcss">
+    @layer utilities {
+      /* 杩涘害鏉＄編鍖?- 鏁村悎缂撳啿杩涘害 */
+      .progress-bar {
+        -webkit-appearance: none;
+        appearance: none;
+        background: transparent;
+        cursor: pointer;
+      }
+      .progress-bar::-webkit-slider-runnable-track {
+        height: 4px;
+        border-radius: 999px;
+        background: 
+          linear-gradient(to right, #38BDF8, #818cf8) 0 0 / var(--progress, 0%) 100% no-repeat,
+          linear-gradient(to right, rgba(255,255,255,0.25) 0%, rgba(255,255,255,0.25) 100%) 0 0 / var(--buffer, 0%) 100% no-repeat,
+          rgba(255,255,255,0.12);
+      }
+      .progress-bar::-webkit-slider-thumb {
+        -webkit-appearance: none;
+        appearance: none;
+        width: 14px;
+        height: 14px;
+        border-radius: 50%;
+        background: #fff;
+        box-shadow: 0 0 8px rgba(99, 102, 241, 0.7);
+        cursor: pointer;
+        margin-top: -5px;
+        transition: transform 0.15s ease, box-shadow 0.15s ease;
+      }
+      .progress-bar:hover::-webkit-slider-thumb {
+        transform: scale(1.2);
+        box-shadow: 0 0 14px rgba(99, 102, 241, 0.9);
+      }
+
+      /* 闊抽噺鏉＄編鍖?*/
+      .volume-bar {
+        -webkit-appearance: none;
+        appearance: none;
+        background: transparent;
+        cursor: pointer;
+      }
+      .volume-bar::-webkit-slider-runnable-track {
+        height: 3px;
+        border-radius: 999px;
+        background: linear-gradient(to right, #38BDF8, #818cf8) 0 0 / var(--volume, 100%) 100% no-repeat,
+                    rgba(255,255,255,0.12);
+      }
+      .volume-bar::-webkit-slider-thumb {
+        -webkit-appearance: none;
+        appearance: none;
+        width: 10px;
+        height: 10px;
+        border-radius: 50%;
+        background: #fff;
+        box-shadow: 0 0 6px rgba(56, 189, 248, 0.6);
+        cursor: pointer;
+        margin-top: -3.5px;
+        transition: transform 0.15s ease;
+      }
+      .volume-bar:hover::-webkit-slider-thumb {
+        transform: scale(1.2);
+      }
+
+      /* 瑙嗛鏆楄鏁堟灉 */
+      .video-vignette::after {
+        content: '';
+        position: absolute;
+        inset: 0;
+        pointer-events: none;
+        background: radial-gradient(ellipse at center, transparent 55%, rgba(0,0,0,0.5) 100%);
+      }
+    }
+
+    /* ========== 娓愬彉鏍稿績璁捐 ========== */
+    #playerContainer {
+      background: 
+        radial-gradient(ellipse at 10% 0%, rgba(56, 189, 248, 0.08) 0%, transparent 30%),
+        radial-gradient(ellipse at 90% 100%, rgba(129, 140, 248, 0.08) 0%, transparent 30%),
+        linear-gradient(180deg, #0a0f1a 0%, #0f172a 100%);
+      border: 1px solid rgba(99, 102, 241, 0.15);
+      position: relative;
+    }
+    
+    /* 鍐呭彂鍏夋弿杈规晥鏋?*/
+    #playerContainer::before {
+      content: '';
+      position: absolute;
+      inset: 0;
+      border-radius: inherit;
+      padding: 1px;
+      background: linear-gradient(135deg, rgba(56, 189, 248, 0.3), rgba(129, 140, 248, 0.3));
+      -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+      -webkit-mask-composite: xor;
+      mask-composite: exclude;
+      pointer-events: none;
+      z-index: 1;
+      opacity: 0.6;
+    }
+
+    /* 鍏ㄥ睆鐘舵€佹牱寮?*/
+    #playerContainer:fullscreen {
+      width: 100vw;
+      height: 100vh;
+      border-radius: 0;
+      background: #000;
+    }
+    #playerContainer:fullscreen::before {
+      opacity: 0;
+    }
+    #playerContainer:-webkit-full-screen {
+      width: 100vw;
+      height: 100vh;
+      border-radius: 0;
+      background: #000;
+    }
+
+    /* 鏍囬鏍?*/
+    #titleBar {
+      transition: height 0.3s ease, opacity 0.3s ease;
+      overflow: hidden;
+      background: linear-gradient(180deg, 
+        rgba(15, 23, 42, 0.95) 0%, 
+        rgba(30, 27, 75, 0.6) 100%);
+      border-bottom: 1px solid rgba(99, 102, 241, 0.1);
+    }
+
+    /* 鎺у埗鏍?*/
+    #controlBar {
+      transition: height 0.3s ease, opacity 0.3s ease;
+      overflow: hidden;
+      background: linear-gradient(0deg, 
+        rgba(15, 23, 42, 0.95) 0%, 
+        rgba(30, 27, 75, 0.7) 100%);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      border-top: 1px solid rgba(99, 102, 241, 0.12);
+    }
+
+    /* 瑙嗛鍖哄煙锛氱偣鍑绘墜鍔挎彁绀?*/
+    #videoWrapper {
+      cursor: pointer;
+    }
+
+    /* 鎺у埗鏍忔寜閽€氱敤鎮仠鍔ㄦ晥 */
+    .control-btn {
+      transition: all 0.2s cubic-bezier(0.4, 0, 0.2, 1);
+    }
+    .control-btn:hover {
+      transform: scale(1.15);
+      color: #38BDF8;
+      filter: drop-shadow(0 0 4px rgba(56, 189, 248, 0.5));
+    }
+    .control-btn:active {
+      transform: scale(0.95);
+    }
+
+    /* 鏍囬鏍忔寜閽?*/
+    .title-btn {
+      transition: all 0.2s ease;
+    }
+    .title-btn:hover {
+      transform: scale(1.1);
+    }
+  </style>
+</head>
+<body class="bg-[#050810] flex items-center justify-center h-screen m-0 overflow-hidden">
+  <!-- 鎾斁鍣ㄤ富瀹瑰櫒 -->
+  <div id="playerContainer" class="relative flex flex-col w-[960px] h-[540px] rounded-xl overflow-hidden shadow-2xl">
+    <!-- 鏍囬鏍?-->
+    <div id="titleBar" class="h-8 flex items-center justify-between px-4 text-gray-200 flex-shrink-0 z-10">
+      <div class="text-sm font-medium flex items-center gap-2">
+        <i class="fa-solid fa-play text-player-accent text-xs"></i>
+        <span class="tracking-wide bg-gradient-to-r from-sky-400 to-indigo-400 bg-clip-text text-transparent">
+          Ultra Video Player
+        </span>
+      </div>
+      <div class="flex items-center gap-2 h-full">
+        <button id="settingsBtn" class="title-btn w-6 h-6 flex items-center justify-center rounded-full hover:bg-white/10">
+          <i class="fa-solid fa-gear text-[11px]"></i>
+        </button>
+        <button id="minBtn" class="title-btn w-6 h-6 flex items-center justify-center rounded-full hover:bg-white/10">
+          <i class="fa-solid fa-minus text-[11px]"></i>
+        </button>
+        <button id="maxBtn" class="title-btn w-6 h-6 flex items-center justify-center rounded-full hover:bg-white/10">
+          <i class="fa-regular fa-square text-[10px]"></i>
+        </button>
+        <button id="closeBtn" class="title-btn w-6 h-6 flex items-center justify-center rounded-full hover:bg-red-500/80 hover:text-white">
+          <i class="fa-solid fa-xmark text-[11px]"></i>
+        </button>
+      </div>
+    </div>
+
+    <!-- 瑙嗛娓叉煋鍖哄煙 -->
+    <div id="videoWrapper" class="flex-1 bg-black relative overflow-hidden video-vignette">
+      <video id="videoPlayer" class="w-full h-full object-contain">
+        <source src="https://www.w3school.com.cn/i/movie.mp4" type="video/mp4">
+        鎮ㄧ殑娴忚鍣ㄤ笉鏀寔瑙嗛鎾斁
+      </video>
+    </div>
+
+    <!-- 搴曢儴鎺у埗鏍?-->
+    <div id="controlBar" class="h-10 flex items-center px-4 gap-3 text-gray-100 flex-shrink-0 z-10">
+      <!-- 鎾斁/鏆傚仠鎸夐挳 -->
+      <button id="playBtn" class="control-btn w-8 h-8 flex items-center justify-center text-white">
+        <i class="fa-solid fa-play text-sm"></i>
+      </button>
+
+      <!-- 鏃堕棿鏄剧ず -->
+      <span id="timeDisplay" class="text-xs font-mono whitespace-nowrap w-28 text-gray-300">00:00 / 00:00</span>
+
+      <!-- 杩涘害鏉?-->
+      <input type="range" id="progressBar" class="progress-bar flex-1 z-10" min="0" max="100" value="0">
+
+      <!-- 闊抽噺鎺у埗 -->
+      <div class="flex items-center gap-2">
+        <button id="muteBtn" class="control-btn w-6 h-6 flex items-center justify-center">
+          <i class="fa-solid fa-volume-high text-xs"></i>
+        </button>
+        <input type="range" id="volumeBar" class="volume-bar w-16" min="0" max="100" value="100">
+      </div>
+
+      <!-- 鍏ㄥ睆鎸夐挳 -->
+      <button id="fullscreenBtn" class="control-btn w-6 h-6 flex items-center justify-center">
+        <i class="fa-solid fa-expand text-sm"></i>
+      </button>
+    </div>
+  </div>
+
+  <script>
+    // 鑾峰彇DOM鍏冪礌
+    const playerContainer = document.getElementById('playerContainer');
+    const titleBar = document.getElementById('titleBar');
+    const videoPlayer = document.getElementById('videoPlayer');
+    const videoWrapper = document.getElementById('videoWrapper');
+    const controlBar = document.getElementById('controlBar');
+    const playBtn = document.getElementById('playBtn');
+    const progressBar = document.getElementById('progressBar');
+    const timeDisplay = document.getElementById('timeDisplay');
+    const muteBtn = document.getElementById('muteBtn');
+    const volumeBar = document.getElementById('volumeBar');
+    const fullscreenBtn = document.getElementById('fullscreenBtn');
+    const minBtn = document.getElementById('minBtn');
+    const maxBtn = document.getElementById('maxBtn');
+    const closeBtn = document.getElementById('closeBtn');
+    const settingsBtn = document.getElementById('settingsBtn');
+
+    // 鍏ㄥ眬鍙橀噺
+    let hideControlsTimer = null;
+    let isFullScreen = false;
+    let clickTimer = null; // 鍗曞嚮/鍙屽嚮鍒ゅ畾瀹氭椂鍣?    const CLICK_DELAY = 300; // 鍙屽嚮鍒ゅ畾闂撮殧锛堟绉掞級锛岀鍚堢郴缁熼粯璁ゅ弻鍑婚槇鍊?
+    // ==================== 鍩虹宸ュ叿鍑芥暟 ====================
+    const formatTime = (seconds) => {
+      if (isNaN(seconds)) return '00:00';
+      const min = Math.floor(seconds / 60);
+      const sec = Math.floor(seconds % 60);
+      return `${min.toString().padStart(2, '0')}:${sec.toString().padStart(2, '0')}`;
+    };
+
+    const updateProgressStyle = () => {
+      progressBar.style.setProperty('--progress', `${progressBar.value}%`);
+    };
+    const updateBufferStyle = (bufferPercent) => {
+      progressBar.style.setProperty('--buffer', `${bufferPercent}%`);
+    };
+    const updateVolumeStyle = () => {
+      volumeBar.style.setProperty('--volume', `${volumeBar.value}%`);
+    };
+
+    // ==================== 鎾斁鎺у埗锛堝鐢ㄥ嚱鏁帮級 ====================
+    const togglePlay = () => {
+      if (videoPlayer.paused) {
+        videoPlayer.play();
+        playBtn.innerHTML = '<i class="fa-solid fa-pause text-sm"></i>';
+      } else {
+        videoPlayer.pause();
+        playBtn.innerHTML = '<i class="fa-solid fa-play text-sm"></i>';
+      }
+    };
+
+    // 鎸夐挳鐐瑰嚮鎾斁/鏆傚仠
+    playBtn.addEventListener('click', (e) => {
+      e.stopPropagation(); // 闃绘鍐掓场鍒拌棰戝尯鍩?      togglePlay();
+    });
+
+    // ==================== 榧犳爣鎺у埗閫昏緫锛堝崟鍑?鍙屽嚮浜掓枼锛?====================
+    // 缁熶竴澶勭悊鐐瑰嚮浜嬩欢锛氬欢杩熷垽瀹氬崟鍑?鍙屽嚮
+    videoWrapper.addEventListener('click', () => {
+      if (clickTimer) {
+        // 宸叉湁瀹氭椂鍣細璇存槑鏄浜屾鐐瑰嚮锛屽垽瀹氫负鍙屽嚮
+        clearTimeout(clickTimer);
+        clickTimer = null;
+        toggleFullscreen();
+      } else {
+        // 绗竴娆＄偣鍑伙細鍚姩瀹氭椂鍣紝瓒呮椂鍚庢墽琛屽崟鍑?        clickTimer = setTimeout(() => {
+          togglePlay();
+          clickTimer = null;
+        }, CLICK_DELAY);
+      }
+    });
+
+    // 绂佺敤鍘熺敓dblclick浜嬩欢锛岄伩鍏嶉噸澶嶈Е鍙?    videoWrapper.addEventListener('dblclick', (e) => {
+      e.preventDefault();
+    });
+
+    // 榧犳爣婊氳疆锛氳皟鑺傞煶閲?    videoWrapper.addEventListener('wheel', (e) => {
+      e.preventDefault();
+      
+      let currentVol = videoPlayer.volume * 100;
+      if (e.deltaY < 0) {
+        currentVol = Math.min(100, currentVol + 5);
+      } else {
+        currentVol = Math.max(0, currentVol - 5);
+      }
+      
+      volumeBar.value = currentVol;
+      videoPlayer.volume = currentVol / 100;
+      volumeBar.dispatchEvent(new Event('input'));
+      
+      resetControlTimer();
+    }, { passive: false });
+
+    // ==================== 瑙嗛鏍稿績浜嬩欢 ====================
+    videoPlayer.addEventListener('ended', () => {
+      playBtn.innerHTML = '<i class="fa-solid fa-play text-sm"></i>';
+    });
+
+    videoPlayer.addEventListener('loadedmetadata', () => {
+      timeDisplay.textContent = `00:00 / ${formatTime(videoPlayer.duration)}`;
+      updateVolumeStyle();
+      updateProgressStyle();
+    });
+
+    videoPlayer.addEventListener('timeupdate', () => {
+      const current = videoPlayer.currentTime;
+      const duration = videoPlayer.duration;
+      progressBar.value = duration ? (current / duration) * 100 : 0;
+      timeDisplay.textContent = `${formatTime(current)} / ${formatTime(duration)}`;
+      updateProgressStyle();
+    });
+
+    videoPlayer.addEventListener('progress', () => {
+      if (videoPlayer.buffered.length > 0) {
+        const bufferedEnd = videoPlayer.buffered.end(videoPlayer.buffered.length - 1);
+        const duration = videoPlayer.duration;
+        updateBufferStyle((bufferedEnd / duration) * 100);
+      }
+    });
+
+    progressBar.addEventListener('input', () => {
+      const position = (progressBar.value / 100) * videoPlayer.duration;
+      videoPlayer.currentTime = position;
+      updateProgressStyle();
+    });
+
+    volumeBar.addEventListener('input', () => {
+      videoPlayer.volume = volumeBar.value / 100;
+      const vol = volumeBar.value;
+      if (vol == 0) {
+        muteBtn.innerHTML = '<i class="fa-solid fa-volume-xmark text-xs"></i>';
+      } else if (vol < 50) {
+        muteBtn.innerHTML = '<i class="fa-solid fa-volume-low text-xs"></i>';
+      } else {
+        muteBtn.innerHTML = '<i class="fa-solid fa-volume-high text-xs"></i>';
+      }
+      updateVolumeStyle();
+    });
+
+    muteBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      videoPlayer.muted = !videoPlayer.muted;
+      if (videoPlayer.muted) {
+        muteBtn.innerHTML = '<i class="fa-solid fa-volume-xmark text-xs"></i>';
+      } else {
+        volumeBar.dispatchEvent(new Event('input'));
+      }
+    });
+
+    // ==================== 鍏ㄥ睆涓庢帶鍒舵爮閫昏緫 ====================
+    function toggleFullscreen() {
+      if (!document.fullscreenElement) {
+        playerContainer.requestFullscreen().catch(err => {
+          console.error('鍏ㄥ睆澶辫触:', err);
+          alert('娴忚鍣ㄩ樆姝簡鍏ㄥ睆璇锋眰锛岃鐐瑰嚮椤甸潰鍚庨噸璇?);
+        });
+      } else {
+        document.exitFullscreen();
+      }
+    }
+    fullscreenBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      toggleFullscreen();
+    });
+
+    document.addEventListener('fullscreenchange', () => {
+      isFullScreen = !!document.fullscreenElement;
+      
+      if (isFullScreen) {
+        titleBar.style.height = '0px';
+        titleBar.style.opacity = '0';
+        fullscreenBtn.innerHTML = '<i class="fa-solid fa-compress text-sm"></i>';
+        resetControlTimer();
+      } else {
+        titleBar.style.height = '32px';
+        titleBar.style.opacity = '1';
+        fullscreenBtn.innerHTML = '<i class="fa-solid fa-expand text-sm"></i>';
+        clearTimeout(hideControlsTimer);
+        showControlBar();
+      }
+    });
+
+    const showControlBar = () => {
+      controlBar.style.height = '40px';
+      controlBar.style.opacity = '1';
+    };
+
+    const hideControlBar = () => {
+      controlBar.style.height = '0px';
+      controlBar.style.opacity = '0';
+    };
+
+    const resetControlTimer = () => {
+      if (!isFullScreen) return;
+      showControlBar();
+      clearTimeout(hideControlsTimer);
+      hideControlsTimer = setTimeout(() => {
+        hideControlBar();
+      }, 2000);
+    };
+
+    playerContainer.addEventListener('mousemove', resetControlTimer);
+
+    // ==================== 鏍囬鏍忔寜閽姛鑳?====================
+    minBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      alert('妯℃嫙鏈€灏忓寲鍔熻兘锛堟祻瑙堝櫒鐜鏃犳硶鎿嶄綔绯荤粺绐楀彛锛?);
+    });
+
+    maxBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (playerContainer.classList.contains('w-full') && playerContainer.classList.contains('h-full')) {
+        playerContainer.classList.remove('w-full', 'h-full');
+        playerContainer.classList.add('w-[960px]', 'h-[540px]');
+        maxBtn.innerHTML = '<i class="fa-regular fa-square text-[10px]"></i>';
+      } else {
+        playerContainer.classList.remove('w-[960px]', 'h-[540px]');
+        playerContainer.classList.add('w-full', 'h-full');
+        maxBtn.innerHTML = '<i class="fa-solid fa-down-left-and-up-right-to-center text-[10px]"></i>';
+      }
+    });
+
+    closeBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      videoPlayer.pause();
+      playerContainer.style.display = 'none';
+    });
+
+    settingsBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      alert('鎵撳紑璁剧疆闈㈡澘');
+    });
+
+    // 鍒濆鍖?    window.addEventListener('load', () => {
+      volumeBar.value = 100;
+      videoPlayer.volume = 1;
+      showControlBar();
+      updateVolumeStyle();
+      updateBufferStyle(0);
+    });
+  </script>
+</body>
+</html>
+
