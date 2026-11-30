@@ -23,6 +23,14 @@ import subprocess
 import sys
 import urllib.request
 
+# d630：CI/Windows 控制台默认 cp1252，中文日志会 UnicodeEncodeError（v0.7.0 CI 实测）。
+#   统一把标准输出改成 UTF-8 + replace，脚本在任何 locale 下都不会因打印而崩。
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
 URL_RUNTIME = ("https://gstreamer.freedesktop.org/data/pkg/windows/{ver}/msvc/"
                "gstreamer-1.0-msvc-x86_64-{ver}.msi")
 URL_DEVEL = ("https://gstreamer.freedesktop.org/data/pkg/windows/{ver}/msvc/"
