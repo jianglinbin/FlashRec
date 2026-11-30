@@ -1,11 +1,15 @@
 #include "platform/clipboard.h"
 
 #define GLFW_INCLUDE_NONE
+#ifdef _WIN32
+// d637：windows.h 先于 glfw3.h —— glfw3.h 会先定义 APIENTRY，随后 minwindef.h
+//   再定义就 C4005 宏重定义。
+#include <windows.h>
+#define GLFW_EXPOSE_NATIVE_WIN32
+#endif
 #include <GLFW/glfw3.h>
 #ifdef _WIN32
-#define GLFW_EXPOSE_NATIVE_WIN32
 #include <GLFW/glfw3native.h>
-#include <windows.h>
 #endif
 
 #include <vector>

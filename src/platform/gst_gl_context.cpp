@@ -2,12 +2,13 @@
 // 只做三件事：取句柄、让出、收回 —— 不认识 GStreamer。
 #include "platform/gst_gl_context.h"
 
-#include <GLFW/glfw3.h>
-
 #include <atomic>
 
 #if defined(_WIN32)
+// d637：windows.h 必须早于 glfw3.h —— glfw3.h 会先定义 APIENTRY，随后 minwindef.h
+//   再定义就 C4005 宏重定义（0.7.0 发布构建里遗留的那条告警）。
 #include <windows.h>
+#include <GLFW/glfw3.h>
 #include <GL/gl.h>
 #define GLFW_EXPOSE_NATIVE_WIN32
 #include <GLFW/glfw3native.h>

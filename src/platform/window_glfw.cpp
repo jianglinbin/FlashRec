@@ -8,6 +8,12 @@
 #include <cmath>    // d210：std::lround（DIP = 物理 / contentScale）
 
 #define GLFW_INCLUDE_NONE
+#ifdef _WIN32
+// d635：windows.h 必须先于 glfw3.h —— glfw3.h 在 APIENTRY 未定义时会自己
+//   `#define APIENTRY __stdcall`，之后 minwindef.h 再定义就触发 C4005 宏重定义
+//   （零告警门槛下属于必须修掉的告警）。
+#include <windows.h>
+#endif
 #include <GLFW/glfw3.h>
 #ifdef _WIN32
 #define GLFW_EXPOSE_NATIVE_WIN32
@@ -599,6 +605,29 @@ void WindowGLFW::destroy() {
   }
 }
 
+#if defined(_WIN32)
+namespace {
+// d635：隐窗到托盘时必须同时撤掉任务栏按钮 —— GLFW 创建窗口时带 WS_EX_APPWINDOW，
+//   该样式会让「隐藏窗口」仍保留任务栏条目：用户看到任务栏里有程序，点它却什么也不出
+//   （真机现象）。隐藏时改成 WS_EX_TOOLWINDOW（不占任务栏），显示时还原为 APPWINDOW。
+void set_taskbar_presence(GLFWwindow* win, bool visible) {
+  if (!win) return;
+  HWND hwnd = glfwGetWin32Window(win);
+  if (!hwnd) return;
+  LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+  LONG_PTR want = ex;
+  if (visible) {
+    want |= WS_EX_APPWINDOW;
+    want &= ~static_cast<LONG_PTR>(WS_EX_TOOLWINDOW);
+  } else {
+    want &= ~static_cast<LONG_PTR>(WS_EX_APPWINDOW);
+    want |= WS_EX_TOOLWINDOW;
+  }
+  if (want != ex) SetWindowLongPtrW(hwnd, GWL_EXSTYLE, want);
+}
+}  // namespace
+#endif
+
 bool WindowGLFW::should_close() const { return win_ && glfwWindowShouldClose(win_); }
 
 void WindowGLFW::swap_buffers() {
@@ -626,12 +655,20 @@ void WindowGLFW::hide_window() {
   if (swap_in_flight_.load(std::memory_order_acquire))
     FR_LOG_WARN("[UI] 隐窗前等待在途交换超时（100ms），仍继续隐窗");
   glfwHideWindow(win_);
+#if defined(_WIN32)
+  // d635：隐窗到托盘时撤掉任务栏按钮（WS_EX_APPWINDOW 会让隐藏窗口仍留一个
+  //   点不开的任务栏条目 —— 真机「任务栏有程序、实际没窗口」的来源）。
+  set_taskbar_presence(win_, false);
+#endif
 }
 
 // d91：显窗 —— 先开窗（角色在 glfwShowWindow → createShellObjects 里重建），再放行渲染。
 // 顺序不能反：开闸后再 show 的话，渲染线程可能在角色重建之前就提交缓冲，又回到同一个坑。
 void WindowGLFW::show_window() {
   if (!win_) return;
+#if defined(_WIN32)
+  set_taskbar_presence(win_, true);  // d635：显窗前恢复任务栏按钮
+#endif
   glfwShowWindow(win_);
   close_handled_ = false;      // 重新显示 = 新一轮关闭请求去抖的起点
   swap_gate_closed_.store(false, std::memory_order_release);
