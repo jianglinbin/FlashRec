@@ -56,9 +56,12 @@ if (_gst_found)
   set(FR_GST_SDK ON)
 else()
   find_package(PkgConfig REQUIRED)
+  # d633：gio-2.0 必须显式列出 —— gst_player 用 GLib 的 GTlsBackend 打 TLS 探针，
+  #   gstreamer 的 pkg-config Requires 不带 gio，Linux 链接会 undefined reference
+  #   （g_tls_backend_get_default / g_tls_backend_supports_tls）。
   pkg_check_modules(GST REQUIRED IMPORTED_TARGET
     gstreamer-1.0 gstreamer-app-1.0 gstreamer-video-1.0 gstreamer-gl-1.0
-    gstreamer-audio-1.0)
+    gstreamer-audio-1.0 gio-2.0)
   message(STATUS "GStreamer: pkg-config ${GST_VERSION}")
   add_library(fr_gst INTERFACE)
   target_link_libraries(fr_gst INTERFACE PkgConfig::GST)
