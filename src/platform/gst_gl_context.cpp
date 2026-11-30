@@ -12,9 +12,13 @@
 #define GLFW_EXPOSE_NATIVE_WIN32
 #include <GLFW/glfw3native.h>
 #elif defined(__linux__)
-#if defined(GLFW_EXPOSE_NATIVE_X11)
-#else
+// d632：glfw3native.h 里 X11 与 GLX 是两套独立开关 —— 只定义 X11 时
+//   glfwGetX11Display() 有声明、glfwGetGLXContext() 没有（CI 实测编译失败）。
+#ifndef GLFW_EXPOSE_NATIVE_X11
 #define GLFW_EXPOSE_NATIVE_X11
+#endif
+#ifndef GLFW_EXPOSE_NATIVE_GLX
+#define GLFW_EXPOSE_NATIVE_GLX
 #endif
 #include <GLFW/glfw3native.h>
 #include <GL/glx.h>

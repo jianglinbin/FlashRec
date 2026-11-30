@@ -96,6 +96,17 @@ jobs:
           "$FR_CMAKE" --build build-pthreads
           "$FR_CMAKE" --install build-pthreads
 
+      # d632：MSVC 下 libcrypto 走 PEM 文件 API 需要 OPENSSL_Applink 符号，官方 applink.c
+      #   必须编进 exe。cmake/uxplay.cmake 从 vcpkg 源码树或 third_party/openssl-applink 取；
+      #   CI runner 没有 vcpkg openssl 源码 → 这里按固定版本下载到约定位置。
+      - name: Fetch OpenSSL applink.c
+        shell: bash
+        run: |
+          mkdir -p third_party/openssl-applink
+          curl -fsSL --retry 3 -o third_party/openssl-applink/applink.c \
+            https://raw.githubusercontent.com/openssl/openssl/openssl-3.5.0/ms/applink.c
+          wc -c third_party/openssl-applink/applink.c
+
       - name: Package Windows
         shell: bash
         timeout-minutes: 30
