@@ -124,6 +124,8 @@ jobs:
           sudo apt-get install -y cmake ninja-build patchelf wget dpkg-dev pkg-config \
             libsystemd-dev libssl-dev libplist-dev python3 python3-venv \
             libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libgstreamer-plugins-bad1.0-dev \
+            libxkbcommon-dev libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev \
+            libxi-dev libwayland-dev libgl1-mesa-dev \
             gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
             gstreamer1.0-plugins-bad gstreamer1.0-libav gstreamer1.0-gl
       - name: Cache third_party/build/tools
