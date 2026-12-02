@@ -166,6 +166,12 @@ jobs:
       - name: Install build deps
         run: |
           sudo apt-get update
+          # ★d659：CI 容器不需要 initramfs / man-db 索引，先把这两个最慢的 dpkg
+          #   trigger 屏蔽掉。装 systemd（由 libsystemd-dev 带入）会触发
+          #   `update-initramfs: Generating /boot/initrd.img-*`，实测在单核小盘上能卡
+          #   十几分钟（110 真机复现）；man-db 的 mandb 重建同样纯属浪费。
+          echo 'set man-db/auto-update false' | sudo debconf-set-selections || true
+          sudo ln -sf /bin/true /usr/sbin/update-initramfs || true
           # ★d657 CI 提速（实测 Install build deps 占 20.9/21 分钟，是 Linux 唯一瓶颈）：
           #   ① --no-install-recommends：原来没加，apt 把数百个推荐包全装了（约 431MB），
           #      dpkg 解包在 NAS 容器的盘上是纯 IO 等待；
