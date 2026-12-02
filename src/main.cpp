@@ -2665,7 +2665,11 @@ int main(int argc, char** argv) {
           // 镜像开始时若还挂着上一场投屏会话，先把它按 Stop 收尾（固化进度 + 发最终
           // NOTIFY），避免两路同时往一条管线里灌：真机症状是旧 VOD 管线吃掉 AirPlay
           // 首帧 IDR，随后 live 建链却永远等不到关键帧（帧在进、0 出画、窗口透明）。
-          if (bus.snapshot().has_session) {
+          // ★d671：快照里已是 AirPlay 会话时**不能** Stop —— 那就是本场镜像自己
+          //   （本事件滞后于自己的 SetUri，主线程稍有卡顿就会同批到达）。真机 22:23
+          //   实测：Stop 把刚建好的会话打成 Stopped，AirPlay 侧随即「整栈重启」踢掉
+          //   手机，用户看到的就是投了一次屏、始终没有画面。
+          if (bus.snapshot().has_session && bus.snapshot().source != CastSource::AirPlay) {
             DmrCommand stop;
             stop.type = DmrCommand::Type::Stop;
             stop.source = CastSource::AirPlay;
@@ -2901,6 +2905,14 @@ int main(int argc, char** argv) {
     const bool main_busy =
         chrome_awake || pip_mode || snap.state == TransportState::Playing ||
         snap.state == TransportState::Transitioning;
+    // ★d671：单轮耗时留证 —— 主线程一旦被某一步阻塞，DMR/AirPlay 命令全部压到阻塞
+    //   结束后才处理（真机 22:23 实测压了 10.7s：镜像首帧已到，SetUri 却晚了 10s 才
+    //   生效，期间手机端还以为投屏没成功）。看门狗抓不到这类"短暂但致命"的阻塞
+    //   （窗口仍在泵消息 → IsHungAppWindow 为假），只能靠这行耗时记录定位。
+    const double work_ms = (mono_now() - now) * 1000.0;
+    if (work_ms > 1000.0)
+      FR_LOG_WARN("[APP] 主循环单轮耗时 {:.0f}ms（命令/状态机/窗口事件被整体推迟）",
+                  work_ms);
     glfwWaitEventsTimeout(main_busy ? 0.008 : 0.05);
   }
 

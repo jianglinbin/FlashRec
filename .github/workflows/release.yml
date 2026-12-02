@@ -140,7 +140,11 @@ jobs:
           rm -rf build-rel
           bash tools/package_windows.sh
 
+      # ★d670：artifact v4 依赖 @actions/artifact v2，检测到非 github.com 的 server
+      #   （内网 Gitea 复刻的 Actions 被当作 GHES）直接抛 GHESNotSupportedError；
+      #   钉 v4.3.1 同样复现（其内置依赖仍是 v2）→ 内网侧跳过上传，只做构建验证。
       - uses: actions/upload-artifact@v4
+        if: github.server_url == 'https://github.com'
         with:
           name: win
           path: |
@@ -214,6 +218,7 @@ jobs:
           rm -rf build-rel   # ★d646：同 windows，防工作区复用残留 CMakeCache
           bash tools/package_linux.sh
       - uses: actions/upload-artifact@v4
+        if: github.server_url == 'https://github.com'
         with:
           name: linux
           path: |
@@ -222,7 +227,9 @@ jobs:
           if-no-files-found: error
 
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
+    # ★d669：发布只走 github.com。内网 Gitea 复刻的 Actions 没有 GitHub Release
+    #   API，跑这一步只会建出半个 Release；内网只负责「两平台构建 + 产物上传」。
+    if: startsWith(github.ref, 'refs/tags/v') && github.server_url == 'https://github.com'
     needs: [windows, linux]
     runs-on: ubuntu-latest
     steps:
