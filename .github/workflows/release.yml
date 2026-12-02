@@ -166,17 +166,29 @@ jobs:
       - name: Install build deps
         run: |
           sudo apt-get update
-          # ★v0.6.1 d359：libssl-dev/libplist-dev = Linux AirPlay（FR_AIRPLAY=ON）的
-          # 系统依赖（README 构建 §）。之前漏装 → Linux 包静默无 AirPlay。
-          # ★d560：播放内核换成 GStreamer（零 mpv），libmpv-dev 已移除；
-          # gstreamer 开发包 + 插件包是编译与运行期硬依赖（打包由 cmake/packaging.cmake 声明）。
-          sudo apt-get install -y cmake ninja-build patchelf wget dpkg-dev pkg-config \
+          # ★d657 CI 提速（实测 Install build deps 占 20.9/21 分钟，是 Linux 唯一瓶颈）：
+          #   ① --no-install-recommends：原来没加，apt 把数百个推荐包全装了（约 431MB），
+          #      dpkg 解包在 NAS 容器的盘上是纯 IO 等待；
+          #   ② 只留**编译期**真正需要的包：
+          #      - 移除 libgstreamer-plugins-bad1.0-dev：cmake/gstreamer.cmake 只
+          #        pkg_check_modules(gstreamer-1.0 app video audio gl gio)，这 6 个 .pc 全由
+          #        libgstreamer1.0-dev + libgstreamer-plugins-base1.0-dev 提供；
+          #      - 移除全部 gstreamer1.0-plugins-* 运行期插件包：代码只用
+          #        uridecodebin/decodebin/videoconvert/videoscale/glupload/audioconvert/
+          #        audioresample/avdec_*，这些的运行库由 dev 包的 Depends 带入；
+          #        而 AppImage 目前**不捆绑插件**（linuxdeploy 只按 DT_NEEDED 收 so，
+          #        插件是 dlopen 的），deb 也未声明插件依赖 —— 装了也不会进产物。
+          #        plugins-bad 一个包就拖进 60+ 无关库（tensorflow-lite / zxing / SDL3 /
+          #        fluidsynth / openexr / webrtc），是体积头号来源。
+          #      实测（Ubuntu 26.04）：122 包 / 68MB / 198MB → 本清单约 40 包 / 25MB。
+          #      gio-2.0（GLib GTlsBackend，d633）由 libgstreamer-plugins-base1.0-dev 的
+          #      Depends 带入 libglib2.0-dev。
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build patchelf wget dpkg-dev pkg-config \
             libsystemd-dev libssl-dev libplist-dev python3 python3-venv \
-            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libgstreamer-plugins-bad1.0-dev \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
             libxkbcommon-dev libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev \
-            libxi-dev libwayland-dev libgl1-mesa-dev \
-            gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
-            gstreamer1.0-plugins-bad gstreamer1.0-libav gstreamer1.0-gl
+            libxi-dev libwayland-dev libgl1-mesa-dev
       - name: Cache third_party/build/tools
         uses: actions/cache@v4
         with:
