@@ -1231,15 +1231,10 @@ void RenderLoop::frame(double now) {
     last_dmg_log_ = now;
   }
 
-  // 是否处于"用户拖拽调整大小"中。d63 曾整链冻结（FBO 重建 + 视频重渲全停，
-  // 画面 = 旧帧拉伸）防「每帧 glTexImage2D + 全视频管线」拖拽卡顿；
-  // d161 改为**降帧续渲**：FBO 重建与视频重渲共用 30fps 时钟（kLiveResizeVideoSec，
-  // 与 d63 动画限帧同先例），未到点的帧沿用旧容量 FBO 的有效内容拉伸顶上，
-  // 到点先按新尺寸重建再全渲染 —— 拖拽中视频持续更新且长宽比始终正确。
-  // 重建放行的依据：app_fbo_ 在 live_resize 中本就每帧精确重建实测无感
-  //（d60 注释：分配走驱动内存池），视频 FBO 同价；大头是视频全管线，已限到 30fps。
-  const bool live_resize = window_.interactive_resize();
-  static constexpr double kLiveResizeVideoSec = 1.0 / 30.0;  // d161：拖拽中视频降帧间隔
+  // 拖拽调整大小中：app_fbo_ 每帧按新尺寸精确重建（d60：分配走驱动内存池，实测无感；
+  // 实测大头是视频全管线，FBO 重建本身不成瓶颈）。历史沿革：d63 一度整链冻结，
+  // d161 改为 30fps 降帧续渲 —— 两者都已随渲染路径重构移除，当前为每帧全渲染。
+  // ★d658：清理重构后残留的 live_resize / kLiveResizeVideoSec 未使用变量（GCC 告警）。
 
   // d214：**视频 stage 区域** —— 标题栏（顶栏）可见时**不计入**渲染区，视频从其下缘开始；
   // 标题栏隐藏（全屏 / 画中画）时才允许占满整窗。规则由用户定：标题栏常显为窗口模式，
