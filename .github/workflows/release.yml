@@ -226,6 +226,13 @@ jobs:
     needs: [windows, linux]
     runs-on: ubuntu-latest
     steps:
+      # ★d667：发布说明全自动化 —— 说明正文来自 **annotated tag 的注解**
+      # （发布时 `git tag -a vX.Y.Z -F RELEASE_NOTES-vX.Y.Z.md --cleanup=verbatim`）。
+      # RELEASE_NOTES 文件本身按制度不进公开仓（d372），tag 注解是唯一的合法载体：
+      # 既随 tag 一起走，又不需要额外密钥/手工 PATCH。
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/download-artifact@v4
         with:
           path: dist
@@ -235,19 +242,34 @@ jobs:
           ls -l dist
           n=$(ls dist | grep -Ec 'FlashRec-.*-win64\.zip|FlashRec-.*-win64-setup\.exe|flashrec_.*_amd64\.deb|FlashRec-.*-x86_64\.AppImage')
           [ "$n" = "4" ] || { echo "四件不齐（$n/4）→ 中止发布"; exit 1; }
-      # latest.json 自 v0.6.8 起由本地发布脚本生成并上传（.workbuddy/fill_release_notes.py）：
-      # 它携带双语 Release Notes（notes/notes_en），内容来自本地仓的
-      # RELEASE_NOTES-vX.Y.Z.md（d372 制度：不进发布仓），CI 拿不到 → 只出 SHA256SUMS。
+      - name: Extract release notes from tag annotation
+        run: |
+          git tag -l --format='%(contents)' "$GITHUB_REF_NAME" > dist/RELEASE_NOTES.md
+          wc -c dist/RELEASE_NOTES.md
+          # 少于 200 字节 = 忘了给 tag 写说明（或用了轻量 tag）→ 直接中止，
+          # 避免又发一个「有版本号、没更新说明」的 Release。
+          [ "$(wc -c < dist/RELEASE_NOTES.md)" -gt 200 ] || {
+            echo "tag $GITHUB_REF_NAME 没有发布说明注解 → 中止发布"; exit 1; }
       - name: Generate SHA256SUMS
         run: |
           (cd dist && sha256sum FlashRec-*-win64.zip FlashRec-*-win64-setup.exe \
             flashrec_*_amd64.deb FlashRec-*-x86_64.AppImage > SHA256SUMS.txt \
             && cat SHA256SUMS.txt)
+      # ★d667：latest.json 也在 CI 内产出（离线模式：哈希取上面的 SHA256SUMS.txt，
+      # 说明取 tag 注解），随后与四件一起由 softprops 上传 —— 更新链路以清单为权威
+      # （AUTO_UPDATE_PLAN §4.2），清单缺一次就等于更新弹窗少一次说明。
+      - name: Generate latest.json (update manifest)
+        run: |
+          python3 tools/gen_latest_json.py --tag "$GITHUB_REF_NAME" \
+            --notes dist/RELEASE_NOTES.md --sums dist/SHA256SUMS.txt \
+            --no-upload --out dist/latest.json
       - uses: softprops/action-gh-release@v2
         with:
+          body_path: dist/RELEASE_NOTES.md
           files: |
             dist/FlashRec-*-win64.zip
             dist/FlashRec-*-win64-setup.exe
             dist/flashrec_*_amd64.deb
             dist/FlashRec-*-x86_64.AppImage
             dist/SHA256SUMS.txt
+            dist/latest.json

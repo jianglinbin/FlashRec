@@ -13,6 +13,7 @@
   ci status [--watch] [--workflow W]        查询/等待最近一次 CI 运行结论
   release list [--repo O/N]                 列出全部 Release（tag / id / 资产数）
   release rm TAG... [--keep-tag] --yes      删除 Release（默认连 tag 一起删，不可逆，须 --yes）
+  release edit TAG --body-file F            用本地文件回填 Release 正文（RELEASE_NOTES 全文）
   publish [--private] [--tags] [--watch]    全流程：建仓(缺才建) → push → CI 触发+等待
 
 token 政策（技能文档已授权，本脚本据此实现）：
@@ -323,6 +324,25 @@ def cmd_release_rm(args) -> None:
             die(f"删除 tag {tag} 失败 HTTP {code}：{data.get('message', '')}")
 
 
+def cmd_release_edit(args) -> None:
+    """把本地发布说明全文回填为 Release 正文（规则 12：说明文件不发布，只作正文来源）。"""
+    tok = token_load()
+    owner, name = ensure_repo_info(tok, *_split_repo(args.repo))
+    p = Path(args.body_file)
+    if not p.is_file():
+        die(f"正文文件不存在：{p}")
+    body = p.read_text(encoding="utf-8").strip()
+    if not body:
+        die(f"正文文件为空：{p}")
+    rel = api_or_die("GET", f"/repos/{owner}/{name}/releases/tags/{args.tag}", tok)
+    patch: dict = {"body": body}
+    if args.title:
+        patch["name"] = args.title
+    api_or_die("PATCH", f"/repos/{owner}/{name}/releases/{rel['id']}", tok, patch)
+    log(f"Release {args.tag} 正文已回填（{len(body)} 字符"
+        + (f"，标题改为「{args.title}」" if args.title else "") + "）")
+
+
 def cmd_push(args) -> None:
     tok = token_load()
     root = require_repo()
@@ -517,6 +537,12 @@ def main() -> None:
     rl_r.add_argument("--keep-tag", action="store_true", help="保留 git tag，只删 Release")
     rl_r.add_argument("--yes", action="store_true", help="确认执行不可逆删除")
     rl_r.set_defaults(func=cmd_release_rm)
+    rl_e = rls.add_parser("edit", help="用本地文件回填 Release 正文")
+    rl_e.add_argument("tag")
+    rl_e.add_argument("--body-file", required=True)
+    rl_e.add_argument("--title")
+    rl_e.add_argument("--repo")
+    rl_e.set_defaults(func=cmd_release_edit)
 
     pb = sub.add_parser("publish", help="全流程：建仓(缺才建)→push→CI")
     pb.add_argument("--private", action="store_true"); pb.add_argument("--tags", action="store_true")

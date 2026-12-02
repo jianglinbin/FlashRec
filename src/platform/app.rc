@@ -6,4 +6,9 @@
 // 菜单快捷方式显示成"通用文档"图标（实测用户截图）。
 //
 // ico 是随包资源（assets/icons/app.ico，由 tools/make_icon.py 生成）；路径相对本 .rc 解析。
+//
+// d665：图标必须用**数字 ID**（1）。写成未定义的 IDI_APP 会被 rc 当作字符串资源名，
+// 资源枚举时排在数字 ID 之后，Explorer/任务管理器取「第一个图标」时可能取不到 →
+// 仍显示通用图标。1 是约定俗成的主图标 ID。
+#define IDI_APP 1
 IDI_APP ICON "../../assets/icons/app.ico"

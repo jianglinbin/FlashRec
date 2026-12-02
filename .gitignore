@@ -1,3 +1,4 @@
-# 发布说明只进本地仓，绝不进公开仓（规则 12 / d655）
-# 该文件内容 = 对应 tag 的 GitHub Release 正文，由本地脚本回填，不作为仓库文件发布。
+# 发布说明只进本地仓，绝不进公开仓（规则 12 / d655 / d667）。
+# 内容 = 对应 tag 的 GitHub Release 正文：发布时全文写进 annotated tag 注解，
+# CI 从注解导出 body 并生成 latest.json，不作为仓库文件发布。
 RELEASE_NOTES-*.md

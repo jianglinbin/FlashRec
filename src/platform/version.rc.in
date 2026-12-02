@@ -1,0 +1,40 @@
+// d665：exe 版本资源（VERSIONINFO）—— 由 CMake configure_file 从本模板生成到构建目录，
+// 版本号直接取 CMakeLists.txt 的 project(VERSION)，不产生第二份真值。
+//
+// 为什么必须有：Windows 任务管理器「启动应用」列表的名称列取 exe 的 FileDescription，
+// 没有就退回文件名（用户实测：别家显示「LightRuler 屏幕亮度调节」，我们显示 flashrec.exe），
+// 发布者列取 CompanyName（缺失即空白）。文件属性页、安装器识别同样读这些字段。
+#pragma code_page(65001)
+
+// VS_VERSION_INFO 是 winver.h 里的宏（= 1）。不 include 的话 rc 会把它当成**字符串**
+// 资源名，Windows 只认 ID=1 的版本资源 → GetFileVersionInfo 直接返回失败（实测踩到）。
+#include <winver.h>
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION @PROJECT_VERSION_MAJOR@,@PROJECT_VERSION_MINOR@,@PROJECT_VERSION_PATCH@,0
+ PRODUCTVERSION @PROJECT_VERSION_MAJOR@,@PROJECT_VERSION_MINOR@,@PROJECT_VERSION_PATCH@,0
+ FILEFLAGSMASK 0x3fL
+ FILEFLAGS 0x0L
+ FILEOS 0x40004L
+ FILETYPE 0x1L
+ FILESUBTYPE 0x0L
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "080404b0"
+    BEGIN
+      VALUE "CompanyName", "FlashRec"
+      VALUE "FileDescription", "FlashRec 投屏接收端"
+      VALUE "FileVersion", "@PROJECT_VERSION@"
+      VALUE "InternalName", "flashrec"
+      VALUE "LegalCopyright", "Copyright (C) 2026 Ben Jiang"
+      VALUE "OriginalFilename", "flashrec.exe"
+      VALUE "ProductName", "FlashRec"
+      VALUE "ProductVersion", "@PROJECT_VERSION@"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x804, 1200
+  END
+END

@@ -80,6 +80,12 @@ src/ui/views/visualizer.cpp  # d610：音频波纹六型绘制
 if (WIN32)
   list(APPEND FR_SOURCES src/platform/tray_win32.cpp)  # 托盘（d81）：Shell_NotifyIcon + 原生菜单
   list(APPEND FR_SOURCES src/platform/app.rc)          # d193：exe 内嵌图标（快捷方式/任务栏取它）
+  # ★d665：版本资源（FileDescription/CompanyName/FileVersion…）。任务管理器「启动应用」列表
+  # 的名称列取 FileDescription、发布者列取 CompanyName，缺失就退化成文件名 + 空白。
+  # 版本号由 project(VERSION) 单向下发，模板不重复版本真值。
+  set(FR_VERSION_RC "${CMAKE_CURRENT_BINARY_DIR}/fr_version.rc")
+  configure_file("${CMAKE_CURRENT_SOURCE_DIR}/src/platform/version.rc.in" "${FR_VERSION_RC}" @ONLY)
+  list(APPEND FR_SOURCES ${FR_VERSION_RC})
 else()
   list(APPEND FR_SOURCES src/platform/tray_linux.cpp)    # 托盘入口（d84）：SNI 优先 + XEmbed 兜底
   list(APPEND FR_SOURCES src/platform/tray_xembed_linux.cpp)

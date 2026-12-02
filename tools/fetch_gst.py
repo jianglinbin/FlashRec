@@ -113,13 +113,21 @@ def main():
     # devel = 头文件 + import lib。只装 devel 会缺 gstreamer-1.0-0.dll 与插件（实测）。
     work = os.path.join(os.path.abspath(args.dest), "_unpack")
     shutil.rmtree(work, ignore_errors=True)
+    # ★d642：机器级 MSI 缓存（~/.cache/flashrec-gst）。自托管 runner 的 HOME 固定，
+    #   同机多次任务免去 freedesktop.org 的大包下载（国内链路慢且易挂死）。
+    machine_cache = os.path.join(os.path.expanduser("~"), ".cache", "flashrec-gst")
     found = ""
     for name, url in (("runtime", URL_RUNTIME), ("devel", URL_DEVEL)):
         msi = os.path.join(os.path.abspath(args.dest), "_msi", f"{name}-{args.version}.msi")
-        if not os.path.exists(msi):
-            download(url.format(ver=args.version), msi)
-        else:
+        cached = os.path.join(machine_cache, f"{name}-{args.version}.msi")
+        if os.path.exists(msi):
             log(f"[skip] MSI 已缓存 {msi}")
+        elif os.path.exists(cached):
+            log(f"[cache] 机器级缓存命中 {cached}")
+            os.makedirs(os.path.dirname(msi), exist_ok=True)
+            shutil.copyfile(cached, msi)
+        else:
+            download(url.format(ver=args.version), msi)
         found = extract(msi, work)
 
     shutil.rmtree(root, ignore_errors=True)
