@@ -65,6 +65,14 @@ else()
   message(STATUS "GStreamer: pkg-config ${GST_VERSION}")
   add_library(fr_gst INTERFACE)
   target_link_libraries(fr_gst INTERFACE PkgConfig::GST)
+  # d660：Wayland 后端下要 gst_gl_display_egl_new_with_egl_handle() 才能拿到
+  #   产品窗口的 EGLDisplay（否则 fill_info 报 EGL_NOT_INITIALIZED）。
+  #   该 .pc 由 Linux 发行版 gstreamer 包提供；缺失时自动退回 gst_gl_display_new()。
+  pkg_check_modules(GST_GL_EGL QUIET gstreamer-gl-egl-1.0)
+  if (GST_GL_EGL_FOUND)
+    target_compile_definitions(fr_gst INTERFACE FLASHREC_GST_HAVE_EGL=1)
+    message(STATUS "GStreamer: EGL display 构造器可用（Wayland）")
+  endif()
   set(FR_GST_SDK OFF)
 endif()
 

@@ -7,6 +7,11 @@
 #include <gst/app/gstappsrc.h>
 #include <gst/app/gstappsink.h>
 #include <gst/gl/gl.h>
+#ifdef FLASHREC_GST_HAVE_EGL
+// d660：EGL（Wayland）下必须把产品自己的 EGLDisplay 交给 GstGL，
+//   否则 gst_gl_display_new() 走默认平台 → fill_info 报 EGL_NOT_INITIALIZED。
+#include <gst/gl/egl/gstgldisplay_egl.h>
+#endif
 #include <gst/gst.h>
 #include <gst/pbutils/pbutils.h>
 #include <gst/video/video.h>
@@ -501,7 +506,16 @@ struct GstPlayer::Impl {
     if (native.kind == 1) plat = GST_GL_PLATFORM_GLX;
     else if (native.kind == 2) plat = GST_GL_PLATFORM_EGL;
 
-    display = gst_gl_display_new();
+    display = nullptr;
+#ifdef FLASHREC_GST_HAVE_EGL
+    if (native.kind == 2 && native.device) {
+      // d660：EGL 平台用产品窗口的 EGLDisplay 建 GstGL display（110 实测：
+      //   gst_gl_display_new() 的默认平台拿不到 egl config id → EGL_NOT_INITIALIZED）。
+      display = GST_GL_DISPLAY(
+          gst_gl_display_egl_new_with_egl_handle(native.device));
+    }
+#endif
+    if (!display) display = gst_gl_display_new();
     app_gl = gst_gl_context_new_wrapped(display, (guintptr)native.context, plat,
                                         GST_GL_API_OPENGL);
     if (!app_gl) {
