@@ -512,7 +512,7 @@ struct GstPlayer::Impl {
       // d660：EGL 平台用产品窗口的 EGLDisplay 建 GstGL display（110 实测：
       //   gst_gl_display_new() 的默认平台拿不到 egl config id → EGL_NOT_INITIALIZED）。
       display = GST_GL_DISPLAY(
-          gst_gl_display_egl_new_with_egl_handle(native.device));
+          gst_gl_display_egl_new_with_egl_display(native.device));
     }
 #endif
     if (!display) display = gst_gl_display_new();
