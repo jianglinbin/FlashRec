@@ -180,6 +180,13 @@ else()
   target_include_directories(flashrec PRIVATE ${X11_INCLUDE_DIR})
   target_link_libraries(flashrec PRIVATE Threads::Threads ${CMAKE_DL_LIBS} ${X11_X11_LIB}
                                           ${X11_Xext_LIB})  # Xext：托盘图标形状掩码（d81）
+  # d660：Wayland 后端的 GL 上下文只能从 EGL 取（glfwGetEGLContext 恒 NULL），
+  #   平台层直接调 eglGetCurrentContext/eglGetCurrentDisplay。
+  find_library(FR_EGL_LIB NAMES EGL)
+  if (NOT FR_EGL_LIB)
+    message(FATAL_ERROR "找不到 libEGL —— Wayland 下 GL 上下文必须走 EGL（装 libegl-dev）")
+  endif()
+  target_link_libraries(flashrec PRIVATE ${FR_EGL_LIB})
   if (FR_HAVE_SNI)
     target_include_directories(flashrec PRIVATE ${SYSTEMD_INCLUDE_DIR})
     target_link_libraries(flashrec PRIVATE ${SYSTEMD_LIBRARY})

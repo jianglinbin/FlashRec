@@ -31,6 +31,7 @@
 #endif
 #include <GLFW/glfw3native.h>
 #include <GL/glx.h>
+#include <EGL/egl.h>  // d660：Wayland 下的当前上下文只能从 EGL 取
 #endif
 
 namespace fr::platform {
@@ -56,17 +57,16 @@ NativeGlContext current_gl_context() {
   out.kind = 0;
 #elif defined(__linux__)
   // d660：Linux 的 GLFW 后端不一定是 X11 —— Ubuntu 桌面默认 Wayland，此时窗口用的是
-  //   EGL 上下文，glfwGetGLXContext() 恒为 NULL，原实现会把「有上下文」误判成「没有」
-  //   → GstGL 共享建不起来、投屏黑屏（110 实机复现：GLFW 后端=wayland + [GST] 当前线程
-  //   没有 GL 上下文）。先按 EGL 取（Wayland 必然命中，X11 若走 EGL 也可），
-  //   取不到再退回 GLX（X11 + GLX）。
-  EGLContext egl_ctx = glfwGetEGLContext(win);
-  EGLDisplay egl_dpy = glfwGetEGLDisplay();
-  GLXContext glx_ctx = glfwGetGLXContext(win);
+  //   EGL 上下文；而且 GLFW 3.4 在 Wayland 下把 EGL 当作 **native** 上下文 API
+  //   （context.source = GLFW_NATIVE_CONTEXT_API），glfwGetEGLContext() 只认
+  //   GLFW_EGL_CONTEXT_API，实测恒返回 NULL（110：make_current 成功但 eglCtx=0x0）。
+  //   → 直接问 EGL 当前上下文（X11+GLX 下则为 EGL_NO_CONTEXT，安全退回 GLX）。
+  const EGLContext egl_ctx = eglGetCurrentContext();
+  const EGLDisplay egl_dpy = eglGetCurrentDisplay();
   FR_LOG_INFO("[GL] 上下文探测 win={} eglCtx={} eglDpy={} glxCtx={}",
-              (void*)win, (void*)egl_ctx, (void*)egl_dpy, (void*)glx_ctx);
-  if (egl_ctx != nullptr) {
-    out.device = (void*)glfwGetEGLDisplay();
+              (void*)win, (void*)egl_ctx, (void*)egl_dpy, (void*)glfwGetGLXContext(win));
+  if (egl_ctx != EGL_NO_CONTEXT && egl_dpy != EGL_NO_DISPLAY) {
+    out.device = (void*)egl_dpy;
     out.context = (void*)egl_ctx;
     out.kind = 2;  // EGL
   } else {
