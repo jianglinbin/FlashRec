@@ -577,7 +577,17 @@ void WindowGLFW::release_context() {
 }
 
 void WindowGLFW::make_current() const {
-  if (win_) glfwMakeContextCurrent(win_);
+  if (!win_) return;
+  glfwMakeContextCurrent(win_);
+  // d660：GLFW 错误默认静默 —— Wayland 下 makeCurrent 失败会直接表现为
+  //   「渲染线程没有 GL 上下文」，把错误码打出来便于定位。
+  const char* desc = nullptr;
+  const int err = glfwGetError(&desc);
+  if (err != GLFW_NO_ERROR) {
+    FR_LOG_WARN("[UI] make_current 失败 err=0x{:x} {}", err, desc ? desc : "");
+  } else {
+    FR_LOG_INFO("[UI] make_current ok current={}", (void*)glfwGetCurrentContext());
+  }
 }
 
 void WindowGLFW::set_swap_interval(int interval) const {
