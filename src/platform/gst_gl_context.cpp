@@ -23,6 +23,10 @@
 #ifndef GLFW_EXPOSE_NATIVE_GLX
 #define GLFW_EXPOSE_NATIVE_GLX
 #endif
+// d660：Wayland 后端只有 EGL 上下文，GLX 取不到；必须暴露 EGL 原生访问。
+#ifndef GLFW_EXPOSE_NATIVE_EGL
+#define GLFW_EXPOSE_NATIVE_EGL
+#endif
 #include <GLFW/glfw3native.h>
 #include <GL/glx.h>
 #endif
@@ -49,9 +53,21 @@ NativeGlContext current_gl_context() {
   out.context = (void*)wglGetCurrentContext();
   out.kind = 0;
 #elif defined(__linux__)
-  out.device = (void*)glfwGetX11Display();
-  out.context = (void*)glfwGetGLXContext(win);
-  out.kind = 1;
+  // d660：Linux 的 GLFW 后端不一定是 X11 —— Ubuntu 桌面默认 Wayland，此时窗口用的是
+  //   EGL 上下文，glfwGetGLXContext() 恒为 NULL，原实现会把「有上下文」误判成「没有」
+  //   → GstGL 共享建不起来、投屏黑屏（110 实机复现：GLFW 后端=wayland + [GST] 当前线程
+  //   没有 GL 上下文）。先按 EGL 取（Wayland 必然命中，X11 若走 EGL 也可），
+  //   取不到再退回 GLX（X11 + GLX）。
+  EGLContext egl_ctx = glfwGetEGLContext(win);
+  if (egl_ctx != nullptr) {
+    out.device = (void*)glfwGetEGLDisplay();
+    out.context = (void*)egl_ctx;
+    out.kind = 2;  // EGL
+  } else {
+    out.device = (void*)glfwGetX11Display();
+    out.context = (void*)glfwGetGLXContext(win);
+    out.kind = 1;  // GLX
+  }
 #endif
   return out;
 }
