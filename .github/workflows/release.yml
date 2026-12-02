@@ -25,7 +25,12 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+      # d641：自托管 Gitea runner（Windows host 模式）下 setup-python 的
+      # python-versions 安装器在 SYSTEM 会话会失败，VM 已预装 Python 3.12
+      # （C:\Python312，机器 PATH）。Gitea runner 注入 ACT=true → 此处跳过，
+      # 直接用 PATH 里的 python；GitHub 环境不受影响（无 ACT 变量）。
       - uses: actions/setup-python@v5
+        if: ${{ !env.ACT }}
         with:
           python-version: "3.12"
       - uses: ilammy/msvc-dev-cmd@v1
@@ -83,11 +88,26 @@ jobs:
         shell: bash
         run: bash tools/fetch_deps.sh
 
+      # d644：此前 git clone 在 runner bash 里出现过 exit 0 却不落盘的怪象（同机 SYSTEM
+      #   bash/cmd 复现均正常，疑为 job 环境变量所致）→ 加诊断 + 硬校验 + tarball 兜底。
       - name: Build pthreads4w
         shell: bash
         run: |
           [ -d third_party/pthreads4w/install ] && { echo "pthreads4w 已缓存，跳过"; exit 0; }
-          git clone --depth 1 https://github.com/Vollstrecker/pthreads4w.git third_party/pthreads4w
+          echo "== 诊断 =="; which git; git --version
+          env | grep -iE '^(GIT_|HOME)' || echo "(无 GIT_*/HOME 环境变量)"
+          rm -rf third_party/pthreads4w
+          if ! git clone --depth 1 https://github.com/Vollstrecker/pthreads4w.git third_party/pthreads4w \
+             || [ ! -f third_party/pthreads4w/CMakeLists.txt ]; then
+            echo "::warning::git clone 异常（exit=$?），回退 codeload tarball"
+            rm -rf third_party/pthreads4w
+            curl -fsSL --retry 3 -o third_party/_pthreads4w.tgz \
+              https://codeload.github.com/Vollstrecker/pthreads4w/tar.gz/refs/heads/master
+            mkdir -p third_party/pthreads4w
+            tar -xzf third_party/_pthreads4w.tgz --strip-components=1 -C third_party/pthreads4w
+            rm -f third_party/_pthreads4w.tgz
+          fi
+          ls third_party/pthreads4w/CMakeLists.txt   # 硬校验：没有源码绝不进 CMake
           "$FR_CMAKE" -S "$(cygpath -m "$PWD/third_party/pthreads4w")" -B build-pthreads -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_C_COMPILER="$FR_MSVC/bin/Hostx64/x64/cl.exe" \
@@ -98,19 +118,27 @@ jobs:
 
       # d632：MSVC 下 libcrypto 走 PEM 文件 API 需要 OPENSSL_Applink 符号，官方 applink.c
       #   必须编进 exe。cmake/uxplay.cmake 从 vcpkg 源码树或 third_party/openssl-applink 取；
-      #   CI runner 没有 vcpkg openssl 源码 → 这里按固定版本下载到约定位置。
+      #   d643 起 applink.c 已入库，这里仅在缺失时兜底下载（避免 raw.githubusercontent 抖动挂 CI）。
       - name: Fetch OpenSSL applink.c
         shell: bash
         run: |
-          mkdir -p third_party/openssl-applink
-          curl -fsSL --retry 3 -o third_party/openssl-applink/applink.c \
-            https://raw.githubusercontent.com/openssl/openssl/openssl-3.5.0/ms/applink.c
-          wc -c third_party/openssl-applink/applink.c
+          if [ -f third_party/openssl-applink/applink.c ]; then
+            echo "applink.c 已入库，跳过下载"
+          else
+            mkdir -p third_party/openssl-applink
+            curl -fsSL --retry 3 -o third_party/openssl-applink/applink.c \
+              https://raw.githubusercontent.com/openssl/openssl/openssl-3.5.0/ms/applink.c
+            wc -c third_party/openssl-applink/applink.c
+          fi
 
       - name: Package Windows
         shell: bash
         timeout-minutes: 30
-        run: bash tools/package_windows.sh
+        run: |
+          # ★d646：runner 挪到 workdir_parent 后会复用工作区目录，残留的 build-rel/
+          #   CMakeCache.txt 指向旧目录哈希 → CMake 报"缓存目录不匹配"。CI 里每次清掉。
+          rm -rf build-rel
+          bash tools/package_windows.sh
 
       - uses: actions/upload-artifact@v4
         with:
@@ -125,6 +153,16 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+      - name: Switch apt mirror to aliyun (d645)
+        run: |
+          # ★d650：docker 镜像自带 docker-clean，每次 apt update/install 后自动删光
+          # /var/cache/apt/archives/*.deb 与 /var/lib/apt/lists/*，导致持久挂载的
+          # apt 缓存永远为空（run 62/63 实证宿主目录 0 文件）—— 先移除它，缓存才落盘
+          sudo rm -f /etc/apt/apt.conf.d/docker-clean
+          # ★d645：archive.ubuntu.com 在自托管 runner 上仅 ~45KB/s（431MB 依赖要 2h+），
+          # 实测国内镜像 aliyun 6.9MB/s 最快（bfsu 4.7 / tuna 4.0 / tencent 4.0）。
+          sudo bash -c 'grep -rl "archive.ubuntu.com\|security.ubuntu.com" /etc/apt/ 2>/dev/null | xargs -r sed -i "s|http://archive.ubuntu.com/ubuntu|https://mirrors.aliyun.com/ubuntu|g; s|http://security.ubuntu.com/ubuntu|https://mirrors.aliyun.com/ubuntu|g"'
+          grep -rh "URIs\|deb " /etc/apt/sources.list /etc/apt/sources.list.d/ 2>/dev/null | head -4
       - name: Install build deps
         run: |
           sudo apt-get update
@@ -152,7 +190,11 @@ jobs:
         run: bash tools/fetch_deps.sh
       - name: Package Linux (deb + AppImage)
         timeout-minutes: 20
-        run: bash tools/package_linux.sh
+        env:
+          FLASHREC_TOOLS_DIR: /opt/tool-cache   # d649：runner 容器持久挂载，linuxdeploy/appimagetool 跨 run 复用（NAS 直连 github 不可达）
+        run: |
+          rm -rf build-rel   # ★d646：同 windows，防工作区复用残留 CMakeCache
+          bash tools/package_linux.sh
       - uses: actions/upload-artifact@v4
         with:
           name: linux

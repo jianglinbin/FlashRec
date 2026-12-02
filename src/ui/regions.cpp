@@ -31,7 +31,7 @@ Geom geom_of(NVGcontext* vg, const Theme& t, float w, float h, const PlaybackSna
   // 无媒体：时间用等宽占位，布局尺寸不随内容跳动。
   // 热路径（每帧 2~4 次）用栈缓冲，避免每秒上千次 std::string 分配（d569）。
   char cur[32];
-  char left[32];
+  char left[40];  // "-%s" + format_hms_to 的 32 字节缓冲，扩容消除 -Wformat-truncation（d647）
   if (media_enabled) {
     format_hms_to(cur, snap.position);
     char tail[32];

@@ -64,7 +64,9 @@ esac
 
 BUILD_DIR="$ROOT/build-pkg"
 DIST="$ROOT/dist"
-TOOLS_DIR="$DIST/.tools"
+# 工具缓存目录：默认 dist/.tools（随仓库，不进版本库）；CI 可用 FLASHREC_TOOLS_DIR
+# 覆盖到 runner 容器的持久挂载，跨 run 复用（d649）
+TOOLS_DIR="${FLASHREC_TOOLS_DIR:-$DIST/.tools}"
 APPIMG_WORK="$DIST/.appimage"
 APPDIR="$APPIMG_WORK/AppDir"
 APP_ID="com.flashrec.FlashRec"
@@ -100,10 +102,16 @@ fetch_tool() {
   local name="$1" url="$2" path="$TOOLS_DIR/$1"
   if [ -x "$path" ]; then echo "$path"; return 0; fi
   mkdir -p "$TOOLS_DIR"
-  log "下载 $name（缓存在 dist/.tools/，之后离线复用）"
-  wget -q -O "$path" "$url" || die "$name 下载失败：$url"
-  chmod +x "$path"
-  echo "$path"
+  log "下载 $name（缓存 $TOOLS_DIR，之后离线复用）"
+  # 直连失败按序试镜像前缀（github 直连在国内网络常态不可达；可用 GH_PROXY_PREFIXES 覆盖）
+  local try
+  for try in "" ${GH_PROXY_PREFIXES:-https://ghproxy.cn/ https://ghfast.top/}; do
+    if wget -q -O "$path" "$try$url"; then
+      chmod +x "$path"
+      echo "$path"; return 0
+    fi
+  done
+  die "$name 下载失败：$url（直连与镜像均失败）"
 }
 
 # ---------------------------------------------------------------- 1. 构建

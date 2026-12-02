@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.24)
 
 # 版本号是打包的唯一来源（deb 文件名 / CPack 元数据 / .desktop）；改版本先改这里，
 # 且必须与 ledger/INDEX.md 中状态为「进行中」的版本一致。
-project(FlashRec VERSION 0.7.1 LANGUAGES C CXX)
+project(FlashRec VERSION 0.7.2 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -92,18 +92,16 @@ else()
   endif()
 endif()
 
-if (FR_AIRPLAY)
-  # 内嵌 AirPlay（v0.6.0）：适配器源码由 cmake/uxplay.cmake 导出，OFF 时列表为空。
-  # ★v0.6.1 d359：ON 但源码列表为空 = 依赖链某环静默失效（UxPlay 未 clone/导出
-  # 失败），会编出「无 AirPlay 的发布包」且零告警 —— 本仓库开发构建曾因缓存 OFF
-  # 踩坑（真机「AirPlay 搜不到」，d358）。钉死：开了开关就必须真有源码。
-  if ("${FR_AIRPLAY_SOURCES}" STREQUAL "")
-    message(FATAL_ERROR
-      "FR_AIRPLAY=ON 但 FR_AIRPLAY_SOURCES 为空 —— UxPlay 适配器导出失败或未执行 "
-      "tools/fetch_deps.sh（third_party/uxplay 缺失）。拒绝静默产出无 AirPlay 的包。")
-  endif()
-  list(APPEND FR_SOURCES ${FR_AIRPLAY_SOURCES})
+# ★d652：AirPlay 恒编入（见 cmake/deps.cmake 的 FORCE 定义），此处不再有开关分支。
+# ★v0.6.1 d359：源码列表为空 = 依赖链某环静默失效（UxPlay 未 clone / 导出失败），
+# 会编出「无 AirPlay 的发布包」且零告警（d358 真机「AirPlay 搜不到」即此坑）。
+# 钉死：恒编入的前提下，源码必须真的存在，否则拒绝配置。
+if ("${FR_AIRPLAY_SOURCES}" STREQUAL "")
+  message(FATAL_ERROR
+    "AirPlay 恒编入（d652）但 FR_AIRPLAY_SOURCES 为空 —— UxPlay 适配器导出失败或未执行 "
+    "tools/fetch_deps.sh（third_party/uxplay 缺失）。本项目不允许产出无 AirPlay 的产物。")
 endif()
+list(APPEND FR_SOURCES ${FR_AIRPLAY_SOURCES})
 
 if (FLASHREC_CONSOLE)
   add_executable(flashrec ${FR_SOURCES})
@@ -127,11 +125,9 @@ endif()
 # "project(VERSION) 是 0.4.0、启动日志却写死 v0.3.1" 这种双真值。
 target_compile_definitions(flashrec PRIVATE FLASHREC_VERSION="${PROJECT_VERSION}")
 
-if (FR_AIRPLAY)
-  # main.cpp 里的 AirPlay 装配/主循环/退出序列全包在 #ifdef FR_AIRPLAY 内；
-  # 不开关时那段代码根本不编译，因此默认产物与纯 DMR 完全一致。
-  target_compile_definitions(flashrec PRIVATE FR_AIRPLAY)
-endif()
+# ★d652：FR_AIRPLAY 宏**无条件**定义 —— main.cpp 的 AirPlay 装配/主循环/退出序列
+# 包在 #ifdef FR_AIRPLAY 内，宏恒定义即恒编入（不存在无 AirPlay 的构建）。
+target_compile_definitions(flashrec PRIVATE FR_AIRPLAY)
 
 if (MSVC)
   target_compile_options(flashrec PRIVATE /utf-8 /W3 /permissive- /Zi

@@ -377,7 +377,7 @@ void PlayerController::apply_state(TransportState next, const char* why, int req
   publish_state(why);
 }
 
-void PlayerController::enter_stopped(const char* why, int req_id) {
+void PlayerController::enter_stopped(const char* why, int req_id, bool hang_pipeline) {
   // R5：Stop 先把当前 RelTime/Duration/URI 固化为会话快照，再进 STOPPED
   stop_at_ = now_;
   snap_.has_session = true;
@@ -390,7 +390,11 @@ void PlayerController::enter_stopped(const char* why, int req_id) {
   reconnect_uri_.clear();
   fit_auto_ = false;   // d281：会话结束，填充策略回到皮肤 fit
   fit_applied_ = -1.0;
-  backend_->set_pause(true);  // 停止后后端静默挂起，保持最后画面 2s（R5）
+  // R5：停止后后端静默挂起，保持最后画面 2s。后端错误路径（hang_pipeline=false）不得
+  // 重挂管线：音频端点缺失等设备级故障下，set_state(PAUSED) 会让 sink 再次激活失败
+  // 再 post 一条 ERROR，与 drain_bus 的排空循环形成「错误→STOPPED→set_pause→再错误」
+  // 的主线程死循环（2026-12-02 真机：CPU 烧满一核、菜单弹不出、退出消息无响应）。
+  if (hang_pipeline) backend_->set_pause(true);  // 停止后后端静默挂起，保持最后画面 2s（R5）
   apply_state(TransportState::Stopped, why, req_id);
   publish_media();
   FR_LOG_INFO("[DMR] [req#{}] 进度快照固化 pos={} dur={} 保持期 {}s", req_id,
@@ -790,7 +794,9 @@ void PlayerController::on_media_ready(double now) {
 }
 
 void PlayerController::on_end(int reason, double now) {
-  if (snap_.state == TransportState::Stopped && !snap_.has_session) return;
+  // 已在 STOPPED 后到达的任何 Ended（错误风暴残留 / 迟到的 EOS）一律忽略：
+  // 若放行会再次走进错误分支重挂管线，与 drain_bus 排空循环叠成死循环。
+  if (snap_.state == TransportState::Stopped) return;
   if (reason == 2) return;  // 显式 stop（后端 Stop 后仍会回一条 Ended）
 
   if (reason == 1) {
@@ -807,7 +813,7 @@ void PlayerController::on_end(int reason, double now) {
       return;
     }
     FR_LOG_ERROR("[DMR] [req#-] 播放错误 → STOPPED（不再重连）");
-    enter_stopped("backend-error", -1);
+    enter_stopped("backend-error", -1, /*hang_pipeline=*/false);
     return;
   }
 

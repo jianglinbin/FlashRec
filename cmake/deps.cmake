@@ -5,11 +5,12 @@ include(FetchContent)
 set(FR_ROOT ${CMAKE_CURRENT_SOURCE_DIR})
 
 # ---- 内嵌 AirPlay（v0.6.0，AIRPLAY_EMBED_PLAN.md）----
-# ON（默认，方案 §10.1）：把 UxPlay 的协议库编成静态库 uxplay_airplay 并挂 AirPlay 适配器。
-# OFF：cast/ 不编译、uxplay.cmake 整体 return、OpenSSL/libplist 不 find，产物回归纯 DMR
-#（模块化要求；也是"依赖装不上时"的退路）。
-# 注意 event_bus 的 AirplayEvent 队列是**无条件**保留的（无生产者即空队列，零开销）。
-option(FR_AIRPLAY "内嵌 AirPlay 接收端（UxPlay lib；开发默认 OFF，发布口径钉 ON —— 规划 §10）" OFF)
+# ★d652（用户 2026-12-02 定）：AirPlay **恒编入**，本项目不存在「不编译 AirPlay」的版本。
+#   历史教训：原先 option 默认 OFF，开发构建静默产出无 AirPlay 的二进制 —— 真机表现为
+#   iPhone 永远搜不到设备、日志里连一行 [AIR] 都没有（d358/d359 同源坑，2026-12-02 再踩）。
+#   这里用 FORCE 覆盖任何传入的 -DFR_AIRPLAY=OFF，从根上杜绝再产出无 AirPlay 的产物。
+#   → 该变量仅作下游 if() 分支的读取标记，不再是用户可关的开关。
+set(FR_AIRPLAY ON CACHE BOOL "【恒为 ON，不可关闭】内嵌 AirPlay 接收端（UxPlay lib）" FORCE)
 
 # pthreads4w 预编译前缀：pupnp 在 Windows 上 find_package(PTHREADS4W) 找它。
 # ★与 FR_AIRPLAY 无关（DMR 侧一直需要）：新开的构建目录若不带上这个前缀，

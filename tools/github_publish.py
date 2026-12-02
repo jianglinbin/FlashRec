@@ -11,6 +11,8 @@
   push [--tags] [--allow-dirty] [--branch B] 推送当前分支（+tag），token 不入 git config
   ci trigger [--workflow W] [--ref R]       触发 workflow_dispatch（无则提示走 tag 触发）
   ci status [--watch] [--workflow W]        查询/等待最近一次 CI 运行结论
+  release list [--repo O/N]                 列出全部 Release（tag / id / 资产数）
+  release rm TAG... [--keep-tag] --yes      删除 Release（默认连 tag 一起删，不可逆，须 --yes）
   publish [--private] [--tags] [--watch]    全流程：建仓(缺才建) → push → CI 触发+等待
 
 token 政策（技能文档已授权，本脚本据此实现）：
@@ -273,6 +275,54 @@ def cmd_repo_meta(args) -> None:
     sync_repo_meta(tok, owner, name, desc, homepage, topics)
 
 
+def _split_repo(s: str | None) -> tuple[str | None, str | None]:
+    if not s:
+        return None, None
+    if "/" not in s:
+        die("--repo 需要 OWNER/NAME 形式")
+    o, n = s.split("/", 1)
+    return o, n
+
+
+def cmd_release_list(args) -> None:
+    tok = token_load()
+    owner, name = ensure_repo_info(tok, *_split_repo(args.repo))
+    rels = api_or_die("GET", f"/repos/{owner}/{name}/releases?per_page=100", tok)
+    if not rels:
+        log(f"{owner}/{name} 没有任何 Release")
+        return
+    log(f"{owner}/{name} 共 {len(rels)} 个 Release：")
+    for r in rels:
+        log(f"  {r['tag_name']:<12s} id={r['id']}  draft={str(r['draft']):<5s} "
+            f"assets={len(r.get('assets') or [])}  {r.get('name') or ''}")
+
+
+def cmd_release_rm(args) -> None:
+    """删除 Release，默认连 tag 一起删（不可逆，必须显式 --yes）。"""
+    if not args.yes:
+        die("删除 Release 不可逆 —— 确认要删请加 --yes")
+    tok = token_load()
+    owner, name = ensure_repo_info(tok, *_split_repo(args.repo))
+    for tag in args.tags:
+        code, rel = api("GET", f"/repos/{owner}/{name}/releases/tags/{tag}", tok)
+        if code == 200:
+            api_or_die("DELETE", f"/repos/{owner}/{name}/releases/{rel['id']}", tok)
+            log(f"Release {tag} 已删除（id={rel['id']}，含全部资产）")
+        elif code == 404:
+            log(f"Release {tag} 不存在，跳过")
+        else:
+            die(f"查询 Release {tag} 失败 HTTP {code}：{rel.get('message', '')}")
+        if args.keep_tag:
+            continue
+        code, data = api("DELETE", f"/repos/{owner}/{name}/git/refs/tags/{tag}", tok)
+        if code == 204:
+            log(f"tag {tag} 已删除")
+        elif code == 404:
+            log(f"tag {tag} 不存在，跳过")
+        else:
+            die(f"删除 tag {tag} 失败 HTTP {code}：{data.get('message', '')}")
+
+
 def cmd_push(args) -> None:
     tok = token_load()
     root = require_repo()
@@ -456,6 +506,17 @@ def main() -> None:
     ct_s = cs.add_parser("status"); ct_s.add_argument("--workflow"); ct_s.add_argument("--repo")
     ct_s.add_argument("--watch", action="store_true"); ct_s.add_argument("--timeout", type=int, default=30)
     ct_s.set_defaults(func=cmd_ci_status)
+
+    rl = sub.add_parser("release", help="Release 管理")
+    rls = rl.add_subparsers(dest="rlcmd", required=True)
+    rl_l = rls.add_parser("list"); rl_l.add_argument("--repo")
+    rl_l.set_defaults(func=cmd_release_list)
+    rl_r = rls.add_parser("rm", help="删除 Release（默认连 tag 一起删）")
+    rl_r.add_argument("tags", nargs="+")
+    rl_r.add_argument("--repo")
+    rl_r.add_argument("--keep-tag", action="store_true", help="保留 git tag，只删 Release")
+    rl_r.add_argument("--yes", action="store_true", help="确认执行不可逆删除")
+    rl_r.set_defaults(func=cmd_release_rm)
 
     pb = sub.add_parser("publish", help="全流程：建仓(缺才建)→push→CI")
     pb.add_argument("--private", action="store_true"); pb.add_argument("--tags", action="store_true")

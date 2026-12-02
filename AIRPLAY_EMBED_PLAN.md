@@ -273,7 +273,7 @@ log.airplay_inbox            bool   false  （收件箱诊断，出厂关）
 
 ## 10. 构建与打包
 
-- 开发默认 `FR_AIRPLAY=OFF`（main.cpp 相关代码全在 #ifdef 内，默认构建零影响）；**发布口径钉 ON**（打包脚本显式 `-DFR_AIRPLAY=ON -DFR_AIRPLAY_INBOX=OFF -DFR_SOAP_INBOX=OFF`）。
+- **AirPlay 恒编入**（d652，用户 2026-12-02 定）：不存在「不编译 AirPlay」的构建 —— `cmake/deps.cmake` 以 `set(FR_AIRPLAY ON CACHE BOOL ... FORCE)` 强制开启并覆盖任何 `-DFR_AIRPLAY=OFF`，`CMakeLists.txt` 无条件定义 `FR_AIRPLAY` 宏并对 `FR_AIRPLAY_SOURCES` 为空直接 FATAL_ERROR。此前「开发默认 OFF」的口径作废。打包仍显式 `-DFR_AIRPLAY_INBOX=OFF -DFR_SOAP_INBOX=OFF`。
 - Windows 依赖：vcpkg 前缀（openssl/libplist 已装好）+ pthreads4w DLL 版 + applink.c 编进 exe。
 - **Windows 打包 DLL 三件**：`libcrypto-3-x64.dll`、`plist-2.0.dll`、`pthreadC3.dll`（按 exe 导入表自检，缺一 die）。
 - Linux：系统包 libssl-dev / libplist-dev；deb 依赖 dpkg-shlibdeps 自动推导；AppImage 由 linuxdeploy 按 DT_NEEDED 捆绑。

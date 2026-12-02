@@ -4,7 +4,7 @@
   "configurePresets": [
     {
       "name": "win-msvc",
-      "displayName": "Windows x64 MSVC + Ninja（DMR，无 AirPlay）",
+      "displayName": "Windows x64 MSVC + Ninja（DMR + AirPlay，AirPlay 恒编入 d652）",
       "generator": "Ninja",
       "binaryDir": "${sourceDir}/build",
       "cacheVariables": {
@@ -15,13 +15,12 @@
     },
     {
       "name": "win-msvc-airplay",
-      "displayName": "Windows x64 MSVC + Ninja（FR_AIRPLAY=ON，真机联调用）",
+      "displayName": "Windows x64 MSVC + Ninja（build-ap 独立目录，真机联调用）",
       "generator": "Ninja",
       "binaryDir": "${sourceDir}/build-ap",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
-        "FLASHREC_CONSOLE": "OFF",
-        "FR_AIRPLAY": "ON"
+        "FLASHREC_CONSOLE": "OFF"
       },
       "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Windows" }
     },

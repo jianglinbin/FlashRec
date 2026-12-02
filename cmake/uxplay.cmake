@@ -9,7 +9,8 @@
 # 规则 8（第三方只读）：third_party/uxplay 一行不改。MSVC 缺的 POSIX 头用构建期
 # 生成的 shim 目录补（落在 build/ 下），不往源码树里塞文件。
 #
-# 开关：-DFR_AIRPLAY=ON 启用；OFF 时本文件整体 return，依赖也不 find。
+# ★d652：AirPlay 恒编入 —— FR_AIRPLAY 由 cmake/deps.cmake 以 FORCE 强制 ON，
+# 此处 if 仅为防御性守卫（正常配置下永不命中）。
 
 if (NOT FR_AIRPLAY)
   return()

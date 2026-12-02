@@ -72,7 +72,7 @@ class PlayerController : public MediaSink {
  private:
   // —— 状态机核心：唯一转移入口（不变量 1/3）——
   void apply_state(TransportState next, const char* why, int req_id = 0);
-  void enter_stopped(const char* why, int req_id);
+  void enter_stopped(const char* why, int req_id, bool hang_pipeline = true);
   void clear_session(const char* why);
 
   void handle_set_uri(const DmrCommand& c, double now);
