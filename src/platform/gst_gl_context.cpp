@@ -2,6 +2,8 @@
 // 只做三件事：取句柄、让出、收回 —— 不认识 GStreamer。
 #include "platform/gst_gl_context.h"
 
+#include "app/log.h"
+
 #include <atomic>
 
 #if defined(_WIN32)
@@ -59,6 +61,10 @@ NativeGlContext current_gl_context() {
   //   没有 GL 上下文）。先按 EGL 取（Wayland 必然命中，X11 若走 EGL 也可），
   //   取不到再退回 GLX（X11 + GLX）。
   EGLContext egl_ctx = glfwGetEGLContext(win);
+  EGLDisplay egl_dpy = glfwGetEGLDisplay();
+  GLXContext glx_ctx = glfwGetGLXContext(win);
+  FR_LOG_INFO("[GL] 上下文探测 win={} eglCtx={} eglDpy={} glxCtx={}",
+              (void*)win, (void*)egl_ctx, (void*)egl_dpy, (void*)glx_ctx);
   if (egl_ctx != nullptr) {
     out.device = (void*)glfwGetEGLDisplay();
     out.context = (void*)egl_ctx;
