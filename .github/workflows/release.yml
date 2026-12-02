@@ -244,12 +244,20 @@ jobs:
           [ "$n" = "4" ] || { echo "四件不齐（$n/4）→ 中止发布"; exit 1; }
       - name: Extract release notes from tag annotation
         run: |
-          git tag -l --format='%(contents)' "$GITHUB_REF_NAME" > dist/RELEASE_NOTES.md
+          set -euo pipefail
+          T="$GITHUB_REF_NAME"
+          # ★d668：actions/checkout 在 tag 事件下建的是**轻量**本地 tag，注解会丢
+          #   （实测 `%(contents)` 只剩几十字节 → 首跑 release job 直接中止）。
+          #   显式按 refs/tags 再拉一次，拿到的才是 annotated tag 对象。
+          git fetch --force --depth=1 origin "+refs/tags/$T:refs/tags/$T"
+          [ "$(git cat-file -t "refs/tags/$T")" = tag ] || {
+            echo "tag $T 不是 annotated tag → 没有发布说明，中止发布"; exit 1; }
+          git cat-file tag "refs/tags/$T" | sed '1,/^$/d' > dist/RELEASE_NOTES.md
           wc -c dist/RELEASE_NOTES.md
           # 少于 200 字节 = 忘了给 tag 写说明（或用了轻量 tag）→ 直接中止，
           # 避免又发一个「有版本号、没更新说明」的 Release。
           [ "$(wc -c < dist/RELEASE_NOTES.md)" -gt 200 ] || {
-            echo "tag $GITHUB_REF_NAME 没有发布说明注解 → 中止发布"; exit 1; }
+            echo "tag $T 的注解过短（缺发布说明）→ 中止发布"; exit 1; }
       - name: Generate SHA256SUMS
         run: |
           (cd dist && sha256sum FlashRec-*-win64.zip FlashRec-*-win64-setup.exe \
